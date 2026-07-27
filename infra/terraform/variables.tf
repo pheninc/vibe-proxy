@@ -71,10 +71,15 @@ variable "models" {
     config; `vertex_model` is the Vertex AI publisher model ID.
 
     VERIFY THESE IDs before your first apply — Google's catalog moves fast and a
-    stale ID fails at request time with an unhelpful 404. Check with:
-      gcloud ai models list --region=<vertex_location>
-    or the Vertex AI model reference. Keep at least one cheap flash-lite model in
-    the list for autocomplete, which fires constantly and dominates token spend.
+    stale ID fails at request time with an unhelpful 404. List publisher models
+    with:
+      gcloud ai model-garden models list --model-filter=gemini
+    Note this is `model-garden`, not `gcloud ai models list` — the latter lists
+    your own uploaded models and never contains Gemini, so it reports every
+    valid ID as missing.
+
+    Keep at least one cheap flash-lite model here for autocomplete, which fires
+    constantly and dominates token spend.
   EOT
 
   validation {
