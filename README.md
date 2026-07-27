@@ -58,9 +58,10 @@ covers the design decisions and the threat model.
 - Authenticated with **both** `gcloud auth login` and
   `gcloud auth application-default login` — they are separate credential stores
   and this project uses each
-- A Postgres database. The default is any provider's free tier (Neon, Supabase,
-  Aiven — no card required), which keeps baseline cost at ~$0. Cloud SQL inside
-  your own project is a one-flag alternative at ~$10–15/month.
+- A Postgres database. Four options, all one flag apart: any provider's free
+  tier (~$0, the default), Postgres on an Always Free GCP VM (~$1/month, nothing
+  leaves your cloud, but you operate it), managed Cloud SQL (~$10–15/month), or
+  none at all (loses per-user keys and budgets).
 
 **Never used Google Cloud, or don't have a project yet?**
 [GCP-SETUP.md](documentation/GCP-SETUP.md) takes you from nothing to ready in

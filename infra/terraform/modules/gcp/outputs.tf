@@ -42,3 +42,18 @@ output "cloudsql_connection_name" {
   description = "Cloud SQL connection name, when database_mode = \"cloudsql\"."
   value       = local.use_cloudsql ? google_sql_database_instance.litellm[0].connection_name : null
 }
+
+output "selfhosted_instance_name" {
+  description = "Name of the self-hosted Postgres VM, or null when database_mode is not \"selfhosted\"."
+  value       = local.use_selfhosted ? google_compute_instance.postgres[0].name : null
+}
+
+output "selfhosted_instance_zone" {
+  description = "Zone of the self-hosted Postgres VM. Needed for `gcloud compute ssh` and for reading serial-port output when diagnosing bootstrap failures."
+  value       = local.use_selfhosted ? google_compute_instance.postgres[0].zone : null
+}
+
+output "selfhosted_internal_ip" {
+  description = "Internal VPC address of the self-hosted Postgres VM. Not reachable from the internet — the instance has no external address."
+  value       = local.use_selfhosted ? google_compute_instance.postgres[0].network_interface[0].network_ip : null
+}

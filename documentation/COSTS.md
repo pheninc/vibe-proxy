@@ -81,9 +81,27 @@ and CPU allocation. This is the setting that converts a near-zero baseline into 
 real fixed bill. Worth it if your team finds the morning delay disruptive;
 otherwise leave it at 0.
 
+**`database_mode = "selfhosted"`** — adds roughly **$1/month**. The `e2-micro`
+and its 30 GB Standard disk fall inside Compute Engine's Always Free tier, and
+Direct VPC egress carries no connector charge. What you do pay for is the Cloud
+NAT gateway: the VM has no external IP, so it needs NAT to reach Debian mirrors
+at boot, and NAT bills hourly.
+
+Two ways this quietly stops being ~$1:
+
+- **A region outside `us-west1` / `us-central1` / `us-east1`.** The VM is then
+  billed normally, around $6–7/month. A Terraform precondition rejects this.
+- **You already use your Always Free `e2-micro` elsewhere.** The allowance is
+  per *billing account*, not per project. Nothing detects this — the VM is
+  simply billed. Check before assuming the saving.
+
+Giving the VM an external IP instead of NAT is worse, not better: in-use
+external IPv4 addresses are billed hourly at a higher rate than the NAT gateway.
+
 **`database_mode = "cloudsql"`** — adds roughly **$10–15/month** for the cheapest
 shared-core instance plus storage, idle or not. Note that `db-f1-micro` carries
-no SLA. Choose this for policy reasons, not preference.
+no SLA. You are buying managed backups, patching, and recovery — which is worth
+more than the price difference the first time you need any of them.
 
 **Putting chat on a Pro-tier model** — several times the flash rate. Reasonable
 for occasional hard problems, expensive as a default. If you want it available,

@@ -79,3 +79,12 @@ output "next_steps" {
     ${var.database_mode == "none" ? "WARNING: database_mode = \"none\". Every developer shares one key. There are no per-user budgets, no usage history, and no way to revoke one person's access without rotating the key for everyone.\n" : ""}
   EOT
 }
+
+output "selfhosted_postgres" {
+  description = "Details of the self-hosted Postgres VM when database_mode = \"selfhosted\", otherwise null. Use these with `gcloud compute ssh` or `get-serial-port-output` if the proxy cannot reach its database."
+  value = var.database_mode == "selfhosted" ? {
+    instance    = one(module.gcp[*].selfhosted_instance_name)
+    zone        = one(module.gcp[*].selfhosted_instance_zone)
+    internal_ip = one(module.gcp[*].selfhosted_internal_ip)
+  } : null
+}

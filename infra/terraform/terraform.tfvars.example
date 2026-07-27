@@ -46,7 +46,13 @@ models = [
 database_mode = "external"
 database_url  = "postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require"
 
-# Alternative: fully self-contained inside your GCP project, ~$10-15/month.
+# Alternative: Postgres on an Always Free e2-micro inside your project, ~$1/month.
+# The ~$1 is the Cloud NAT gateway; the VM and its 30GB Standard disk are free.
+# Requires gcp_region to be us-west1, us-central1, or us-east1.
+# You operate this database — no managed backups, patching, or failover.
+# database_mode = "selfhosted"
+
+# Alternative: managed Postgres inside your GCP project, ~$10-15/month.
 # database_mode = "cloudsql"
 
 # Alternative: no database, no per-user controls, $0.

@@ -137,13 +137,15 @@ Per-developer keys, spend limits, usage history, and the ability to revoke one
 person's access all live in a Postgres database. Without one you get a single
 shared key and none of those controls.
 
-  1) External Postgres  ${GREEN}free${RESET} — any provider with a free tier. Recommended.
-  2) Cloud SQL          ~\$10-15/month — self-contained in your GCP project.
-  3) None               free, but no per-user controls at all.
+  1) External Postgres    ${GREEN}free${RESET} — any provider's free tier. Simplest to stand up.
+  2) Self-hosted in GCP   ~\$1/month — Postgres on a free-tier VM in your project.
+                          Nothing leaves your cloud, but you operate the database.
+  3) Cloud SQL            ~\$10-15/month — managed, in your project.
+  4) None                 free, but no per-user controls at all.
 
 EOF
 
-DB_CHOICE="$(ask "Choose 1, 2, or 3" "1")"
+DB_CHOICE="$(ask "Choose 1, 2, 3, or 4" "1")"
 DATABASE_URL=""
 case "$DB_CHOICE" in
   1)
@@ -163,11 +165,45 @@ EOF
     note "Free tiers are storage-limited. Stored prompts fill them quickly; keep spend_log_retention_days tight."
     ;;
   2)
-    DATABASE_MODE="cloudsql"
-    printf '\n%sThis carries a standing monthly cost even when idle.%s\n' "$YELLOW" "$RESET"
-    confirm "Continue with Cloud SQL?" || die "Aborted. Re-run and pick option 1 for a free database."
+    DATABASE_MODE="selfhosted"
+    cat <<EOF
+
+Postgres runs on a Compute Engine e2-micro inside your project, reached from
+Cloud Run over Direct VPC egress. The VM and its 30 GB disk are covered by the
+Always Free tier; the ~\$1/month is the Cloud NAT gateway the VM needs to fetch
+packages at boot, since it has no public address.
+
+${YELLOW}You operate this database.${RESET} No managed backups, no patching, no failover.
+It stores your virtual keys and, with prompt auditing on, your team's code.
+Cloud SQL costs more because someone else does that work.
+
+EOF
+    # Always Free covers Compute Engine only in these three regions. Region was
+    # already chosen above, so offer to correct it rather than failing later.
+    case "$REGION" in
+      us-west1 | us-central1 | us-east1)
+        note "Region $REGION is covered by the Always Free tier."
+        ;;
+      *)
+        printf '%sRegion %s is not covered by the Always Free tier.%s\n' "$YELLOW" "$REGION" "$RESET"
+        printf 'Only us-west1, us-central1, and us-east1 are — elsewhere the VM is\n'
+        printf 'billed normally, which removes the reason to choose this option.\n\n'
+        if confirm "Switch the deployment region to us-central1?"; then
+          REGION="us-central1"
+          note "Region set to us-central1. Vertex stays at $VERTEX_LOCATION."
+        else
+          die "Aborted. Re-run and choose an Always Free region, or pick option 3 (Cloud SQL)."
+        fi
+        ;;
+    esac
+    confirm "Continue with self-hosted Postgres?" || die "Aborted. Re-run and pick another option."
     ;;
   3)
+    DATABASE_MODE="cloudsql"
+    printf '\n%sThis carries a standing monthly cost even when idle.%s\n' "$YELLOW" "$RESET"
+    confirm "Continue with Cloud SQL?" || die "Aborted. Re-run and pick option 1 or 2 for a cheaper database."
+    ;;
+  4)
     DATABASE_MODE="none"
     printf '\n%sWithout a database you cannot:%s\n' "$YELLOW" "$RESET"
     printf '  - give each developer their own key or budget\n'
