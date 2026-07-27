@@ -23,6 +23,7 @@ configuration. Model tokens are the real bill.
 | `google_project_iam_custom_role` | Exactly two Vertex permissions — see below. |
 | `google_secret_manager_secret` ×4–5 | Rendered config, master key, salt key, admin UI password, and the database URL when one exists. |
 | `google_sql_database_instance` | Only when `database_mode = "cloudsql"`. No public IP. |
+| `google_compute_instance` + VPC, subnet, firewall, router, NAT | Only when `database_mode = "selfhosted"`. Postgres on an Always Free `e2-micro`, no external IP. |
 | `google_billing_budget` | Only when `billing_account_id` is set. |
 
 ### Least privilege
@@ -51,10 +52,16 @@ a re-apply.
 | `name_prefix` | `string` | Prefix for every resource name. |
 | `labels` | `map(string)` | Merged into the module's own labels. |
 | `models` | `list(object({alias, vertex_model}))` | Models exposed by the proxy. |
-| `database_mode` | `string` | `external` / `cloudsql` / `none`. |
+| `database_mode` | `string` | `external` / `selfhosted` / `cloudsql` / `none`. |
 | `database_url` | `string` (sensitive) | Connection string when `database_mode = "external"`. |
 | `cloudsql_tier` | `string` | Machine tier when `database_mode = "cloudsql"`. |
 | `cloudsql_deletion_protection` | `bool` | Blocks `terraform destroy` on the instance. |
+| `selfhosted_zone` | `string` | Zone for the Postgres VM. Empty derives `<region>-a`. |
+| `selfhosted_machine_type` | `string` | Only `e2-micro` is Always Free. |
+| `selfhosted_disk_gb` | `number` | 30 is the free ceiling; a precondition rejects more. |
+| `selfhosted_disk_type` | `string` | Only `pd-standard` is free; a precondition rejects others. |
+| `selfhosted_image` | `string` | Debian-family; the bootstrap assumes apt and systemd. |
+| `selfhosted_subnet_cidr` | `string` | Must exceed `max_instances` — Direct VPC egress takes an IP per instance. |
 | `master_key` | `string` (sensitive) | Admin key. Empty generates one. |
 | `admin_ui_username` | `string` | Admin UI login. |
 | `admin_ui_password` | `string` (sensitive) | Admin UI password. Empty generates one. |
@@ -86,6 +93,9 @@ a re-apply.
 | `service_account_email` | Runtime identity. |
 | `custom_role_id` | The Vertex-inference-only custom role. |
 | `cloudsql_connection_name` | Connection name, or `null` when not using Cloud SQL. |
+| `selfhosted_instance_name` | Postgres VM name, or `null`. |
+| `selfhosted_instance_zone` | Zone — needed for `gcloud compute ssh` and serial-port output. |
+| `selfhosted_internal_ip` | Internal VPC address. Not reachable from the internet. |
 
 No output exposes the master key or the database URL directly — both are read
 from Secret Manager on demand by `scripts/vibe-admin.sh`.
@@ -143,6 +153,13 @@ module "proxy" {
 cleanly, then fails every request with a 404. Verify against `/v1/models` before
 handing out keys. If a known-good ID 404s, the region is the usual culprit — try
 `vertex_location = "global"`.
+
+**`selfhosted` means you operate a database.** No managed backups, no patching,
+no failover. It holds virtual keys and, with prompt storage on, your team's
+source code. Its Always Free allowance is also per *billing account* — if you
+already run an `e2-micro` elsewhere, this one is billed and nothing warns you.
+Preconditions guard the region, disk type, and disk size, because those are the
+settings that silently forfeit the free tier.
 
 **`database_mode = "none"` disables most of the product.** No per-developer
 keys, budgets, usage history, or selective revocation. It exists for solo

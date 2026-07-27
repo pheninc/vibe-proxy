@@ -10,7 +10,7 @@
 #   1. Locals and API enablement
 #   2. Generated credentials
 #   3. Identity and IAM
-#   4. Database (optional, Cloud SQL only)
+#   4. Database — Cloud SQL, or self-hosted Postgres on an Always Free VM
 #   5. Secrets
 #   6. Cloud Run service
 #   7. Billing alert (optional)
@@ -40,8 +40,15 @@ locals {
     component  = "vibe-proxy"
   }, var.labels)
 
-  has_database = var.database_mode != "none"
-  use_cloudsql = var.database_mode == "cloudsql"
+  has_database   = var.database_mode != "none"
+  use_cloudsql   = var.database_mode == "cloudsql"
+  use_selfhosted = var.database_mode == "selfhosted"
+
+  # Both managed and self-hosted modes generate their own password.
+  generates_db_password = local.use_cloudsql || local.use_selfhosted
+
+  db_name = "litellm"
+  db_user = "litellm"
 
   # Cloud SQL is reached over a unix socket mounted by Cloud Run, so the host
   # portion of the URL is the socket directory rather than a hostname.
@@ -53,7 +60,28 @@ locals {
     google_sql_database_instance.litellm[0].connection_name,
   ) : ""
 
-  effective_database_url = local.use_cloudsql ? local.cloudsql_database_url : var.database_url
+  # Self-hosted Postgres is reached over the VPC on its internal IP. Traffic
+  # never leaves the network and the VM has no public address.
+  selfhosted_database_url = local.use_selfhosted ? format(
+    "postgresql://%s:%s@%s:5432/%s",
+    local.db_user,
+    random_password.database[0].result,
+    google_compute_instance.postgres[0].network_interface[0].network_ip,
+    local.db_name,
+  ) : ""
+
+  effective_database_url = (
+    local.use_cloudsql ? local.cloudsql_database_url :
+    local.use_selfhosted ? local.selfhosted_database_url :
+    var.database_url
+  )
+
+  # Compute Engine's Always Free allowance covers one e2-micro per month, and
+  # only in these regions. Deploying elsewhere silently forfeits the entire
+  # point of this mode, so it is validated rather than documented.
+  always_free_regions = ["us-west1", "us-central1", "us-east1"]
+
+  selfhosted_zone = var.selfhosted_zone != "" ? var.selfhosted_zone : "${var.region}-a"
 }
 
 # ---------------------------------------------------------------------------
@@ -70,6 +98,7 @@ locals {
       "cloudresourcemanager.googleapis.com",
     ],
     local.use_cloudsql ? ["sqladmin.googleapis.com"] : [],
+    local.use_selfhosted ? ["compute.googleapis.com"] : [],
     var.billing_account_id != "" ? ["billingbudgets.googleapis.com"] : [],
   )
 }
@@ -202,7 +231,7 @@ resource "google_cloud_run_v2_service_iam_member" "public" {
 # ---------------------------------------------------------------------------
 
 resource "random_password" "database" {
-  count = local.use_cloudsql ? 1 : 0
+  count = local.generates_db_password ? 1 : 0
 
   length = 32
   # No special characters: the password is interpolated into a Postgres URL and
@@ -272,6 +301,235 @@ resource "google_sql_user" "litellm" {
   name     = "litellm"
   instance = google_sql_database_instance.litellm[0].name
   password = random_password.database[0].result
+}
+
+# ---------------------------------------------------------------------------
+# Self-hosted Postgres on an Always Free e2-micro (database_mode = "selfhosted").
+#
+# Compute Engine's Always Free tier covers one e2-micro per month plus 30 GB of
+# Standard persistent disk, in us-west1 / us-central1 / us-east1. Cloud Run
+# reaches it over Direct VPC egress, which — unlike a Serverless VPC Access
+# connector at roughly $11/month — has no standing charge and scales to zero.
+# Together that is a Postgres inside your own project at no monthly cost.
+#
+# The trade you are making: this database is yours to operate. Nobody patches
+# it, nobody takes backups, nobody pages when the disk fills. It stores virtual
+# keys and, if prompt storage is on, your developers' source code. Cloud SQL
+# costs money precisely because someone else does that work.
+#
+# Two things that silently cost money if you get them wrong, both guarded:
+#   - a region outside the Always Free list
+#   - a disk type other than pd-standard
+# ---------------------------------------------------------------------------
+
+resource "google_compute_network" "postgres" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project                 = var.project_id
+  name                    = "${local.name}-net"
+  auto_create_subnetworks = false
+  description             = "Carries Cloud Run to the vibe-proxy Postgres instance. No internet gateway is needed in either direction."
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_compute_subnetwork" "postgres" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project       = var.project_id
+  name          = "${local.name}-subnet"
+  region        = var.region
+  network       = google_compute_network.postgres[0].id
+  ip_cidr_range = var.selfhosted_subnet_cidr
+
+  # Direct VPC egress allocates an address per Cloud Run instance out of this
+  # range, so it must comfortably exceed max_instances. A /24 is free and
+  # removes the failure mode entirely.
+  private_ip_google_access = true
+}
+
+# Only Cloud Run may reach Postgres, and only on 5432. The VM has no external
+# address at all, so this is defence in depth rather than the sole control.
+resource "google_compute_firewall" "postgres_from_cloudrun" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project     = var.project_id
+  name        = "${local.name}-allow-postgres"
+  network     = google_compute_network.postgres[0].name
+  description = "Cloud Run (Direct VPC egress) to Postgres."
+  direction   = "INGRESS"
+
+  source_ranges = [var.selfhosted_subnet_cidr]
+  target_tags   = ["${local.name}-postgres"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["5432"]
+  }
+}
+
+# Identity for the VM. It exists so the instance can pull its Postgres password
+# from Secret Manager at boot rather than receiving it through instance
+# metadata, which is readable by anyone holding compute.instances.get.
+resource "google_service_account" "postgres" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project      = var.project_id
+  account_id   = "${local.name}-db-sa"
+  display_name = "vibe-proxy Postgres VM"
+  description  = "Runs the self-hosted Postgres instance. Reads only its own database password."
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret" "db_password" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project   = var.project_id
+  secret_id = "${local.name}-db-password"
+  labels    = local.labels
+
+  replication {
+    user_managed {
+      dynamic "replicas" {
+        for_each = local.secret_replication_regions
+        content {
+          location = replicas.value
+        }
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret_version" "db_password" {
+  count = local.use_selfhosted ? 1 : 0
+
+  secret      = google_secret_manager_secret.db_password[0].id
+  secret_data = random_password.database[0].result
+}
+
+resource "google_secret_manager_secret_iam_member" "postgres_vm" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.db_password[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.postgres[0].email}"
+}
+
+resource "google_compute_instance" "postgres" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project      = var.project_id
+  name         = "${local.name}-db"
+  zone         = local.selfhosted_zone
+  machine_type = var.selfhosted_machine_type
+  tags         = ["${local.name}-postgres"]
+  labels       = local.labels
+
+  # Guards the two settings that quietly forfeit the Always Free allowance.
+  lifecycle {
+    precondition {
+      condition     = contains(local.always_free_regions, var.region)
+      error_message = "database_mode = \"selfhosted\" targets Compute Engine's Always Free tier, which only covers us-west1, us-central1, and us-east1. Region '${var.region}' would be billed at the normal rate, defeating the purpose of this mode — set gcp_region to one of the three, or use database_mode = \"cloudsql\"."
+    }
+
+    precondition {
+      condition     = var.selfhosted_disk_type == "pd-standard"
+      error_message = "Only pd-standard is covered by the Always Free 30 GB disk allowance. Balanced and SSD disks are billed from the first byte."
+    }
+
+    precondition {
+      condition     = var.selfhosted_disk_gb <= 30
+      error_message = "The Always Free tier covers 30 GB of Standard persistent disk. Larger disks are billed for the excess."
+    }
+  }
+
+  boot_disk {
+    initialize_params {
+      image = var.selfhosted_image
+      size  = var.selfhosted_disk_gb
+      type  = var.selfhosted_disk_type
+    }
+  }
+
+  network_interface {
+    network    = google_compute_network.postgres[0].id
+    subnetwork = google_compute_subnetwork.postgres[0].id
+    # Deliberately no access_config block — the VM gets no external IP and is
+    # unreachable from the internet. Package installation at boot goes through
+    # the Cloud NAT below.
+  }
+
+  service_account {
+    email  = google_service_account.postgres[0].email
+    scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+  }
+
+  metadata = {
+    # Password is fetched from Secret Manager by the startup script, not passed
+    # here — instance metadata is readable by anyone with compute.instances.get.
+    db-password-secret = google_secret_manager_secret.db_password[0].secret_id
+    db-name            = local.db_name
+    db-user            = local.db_user
+    allowed-cidr       = var.selfhosted_subnet_cidr
+    enable-oslogin     = "TRUE"
+  }
+
+  metadata_startup_script = templatefile("${path.module}/templates/postgres-bootstrap.sh.tftpl", {
+    db_name      = local.db_name
+    db_user      = local.db_user
+    allowed_cidr = var.selfhosted_subnet_cidr
+    secret_id    = google_secret_manager_secret.db_password[0].secret_id
+    project_id   = var.project_id
+  })
+
+  # Instances stopped by maintenance should come back on their own; this
+  # database has no replica to fail over to.
+  scheduling {
+    automatic_restart   = true
+    on_host_maintenance = "MIGRATE"
+    preemptible         = false
+  }
+
+  allow_stopping_for_update = true
+
+  depends_on = [
+    google_project_service.required,
+    google_secret_manager_secret_iam_member.postgres_vm,
+    google_compute_router_nat.postgres,
+  ]
+}
+
+# The VM has no external IP, so it needs NAT to reach the Debian package mirrors
+# during first boot. NAT gateways bill hourly, but only while the mode is in use
+# — and without it the instance boots with no Postgres installed.
+resource "google_compute_router" "postgres" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project = var.project_id
+  name    = "${local.name}-router"
+  region  = var.region
+  network = google_compute_network.postgres[0].id
+}
+
+resource "google_compute_router_nat" "postgres" {
+  count = local.use_selfhosted ? 1 : 0
+
+  project = var.project_id
+  name    = "${local.name}-nat"
+  region  = var.region
+  router  = google_compute_router.postgres[0].name
+
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "LIST_OF_SUBNETWORKS"
+
+  subnetwork {
+    name                    = google_compute_subnetwork.postgres[0].id
+    source_ip_ranges_to_nat = ["ALL_IP_RANGES"]
+  }
 }
 
 # ═══ 5. Secrets ═════════════════════════════════════════════════════════
@@ -486,6 +744,25 @@ resource "google_cloud_run_v2_service" "proxy" {
       max_instance_count = var.max_instances
     }
 
+    # Direct VPC egress — no Serverless VPC Access connector. A connector would
+    # add roughly $11/month of always-on compute whether or not anything is
+    # using it, which is the charge that historically made a self-hosted
+    # database on GCP pointless. Direct egress bills network traffic only and
+    # scales to zero with the service.
+    #
+    # PRIVATE_RANGES_ONLY keeps public traffic (Vertex AI) on the default path
+    # and sends only RFC-1918 destinations through the VPC.
+    dynamic "vpc_access" {
+      for_each = local.use_selfhosted ? [1] : []
+      content {
+        egress = "PRIVATE_RANGES_ONLY"
+        network_interfaces {
+          network    = google_compute_network.postgres[0].id
+          subnetwork = google_compute_subnetwork.postgres[0].id
+        }
+      }
+    }
+
     dynamic "volumes" {
       for_each = local.use_cloudsql ? [1] : []
       content {
@@ -694,7 +971,7 @@ resource "google_billing_budget" "proxy" {
   display_name    = "${local.name} monthly budget"
 
   budget_filter {
-    projects = ["projects/${data.google_project.current.number}"]
+    projects = ["projects/${data.google_project.current[0].number}"]
 
     # Scope the alert to AI Platform spend so it tracks the proxy rather than
     # unrelated activity in a shared project.
@@ -731,6 +1008,11 @@ resource "google_billing_budget" "proxy" {
   depends_on = [google_project_service.required]
 }
 
+# Only the budget resource needs the project number, so this is gated to match.
+# Left ungated it forces a resourcemanager.projects.get on every plan, including
+# deployments that never enable budget alerts.
 data "google_project" "current" {
+  count = var.billing_account_id != "" ? 1 : 0
+
   project_id = var.project_id
 }

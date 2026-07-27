@@ -90,9 +90,29 @@ coding sends whole files on every request, so stored prompts accumulate fast.
 Keep `spend_log_retention_days` tight and prune on a schedule — see
 [Managing log growth](#managing-log-growth).
 
-**`cloudsql` (~$10–15/month).** Terraform provisions Postgres inside your
-project. No third party, everything under your own IAM, standing monthly cost
-even when idle. Choose this when policy requires it, not by default.
+**`selfhosted` (~$1/month).** Postgres on a Compute Engine `e2-micro` inside
+your project, reached from Cloud Run over Direct VPC egress. The VM and its
+30 GB Standard disk are covered by Compute Engine's Always Free tier, and Direct
+VPC egress has no connector charge — the roughly $1 is the Cloud NAT gateway the
+VM needs to fetch packages at boot, since it has no public address.
+
+Only available in `us-west1`, `us-central1`, or `us-east1` — the Always Free
+regions. A precondition rejects anything else rather than letting you discover
+the bill later, and the same guard rejects a non-Standard disk or one over 30 GB.
+
+The trade is real: **you operate this database.** No managed backups, no
+patching, no failover, nobody paged when the disk fills. It holds your virtual
+keys and, with prompt auditing on, your team's source code. Cloud SQL costs more
+precisely because someone else does that work. Take backups.
+
+Also worth knowing: the Always Free `e2-micro` allowance is **per billing
+account**. If you already run one elsewhere, this VM is billed normally and the
+cost advantage disappears silently.
+
+**`cloudsql` (~$10–15/month).** Terraform provisions managed Postgres inside
+your project — backups, patching, and point-in-time recovery handled for you.
+Standing monthly cost even when idle. This is the right choice when the database
+matters enough that operating it yourself is a liability.
 
 **`none` (free, and limited).** No database. One shared key for everyone, no
 budgets, no history, no selective revocation. Fine for a solo experiment; not

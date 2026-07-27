@@ -99,21 +99,32 @@ variable "database_mode" {
     Where the LiteLLM control-plane database lives. This is the single biggest
     cost decision in the project.
 
-      "external" — you supply database_url from any Postgres provider. Free tiers
-                   (Neon, Supabase, Aiven) cost $0 and keep the whole deployment
-                   at near-zero baseline. This is the default.
-      "cloudsql" — Terraform provisions Cloud SQL Postgres inside your project.
-                   Fully self-contained and no third party, but carries a real
-                   monthly floor (~$10-15). Choose this only if policy requires
-                   data to stay in your own cloud.
-      "none"     — no database. The proxy runs on a single shared key with no
-                   per-user budgets, no usage history, and no revocation. Costs
-                   nothing but gives up requirements that most teams need.
+      "external"   — you supply database_url from any Postgres provider. Free
+                     tiers (Neon, Supabase, Aiven) cost $0 and keep the whole
+                     deployment at near-zero baseline. This is the default.
+      "selfhosted" — Postgres on a Compute Engine e2-micro inside your project,
+                     reached over Direct VPC egress. Roughly $1/month, entirely
+                     GCP-native, no third party. The catch is that the database
+                     is yours to operate: no managed backups, no patching, no
+                     failover. See the cost note below.
+      "cloudsql"   — Terraform provisions managed Cloud SQL Postgres. Fully
+                     self-contained with backups and patching handled for you,
+                     at a real monthly floor of roughly $10-15.
+      "none"       — no database. The proxy runs on a single shared key with no
+                     per-user budgets, no usage history, and no revocation.
+                     Costs nothing but gives up what most teams need.
+
+    On "selfhosted" costing ~$1 rather than $0: the e2-micro and its 30 GB
+    Standard disk are covered by Compute Engine's Always Free tier, and Direct
+    VPC egress has no connector charge. But the VM has no external IP, so it
+    needs Cloud NAT to reach Debian mirrors at boot — and a NAT gateway bills
+    hourly. That is the entire delta. Giving the VM an external IP instead is
+    worse: in-use external IPv4 addresses cost more than the NAT does.
   EOT
 
   validation {
-    condition     = contains(["external", "cloudsql", "none"], var.database_mode)
-    error_message = "database_mode must be one of: external, cloudsql, none."
+    condition     = contains(["external", "cloudsql", "selfhosted", "none"], var.database_mode)
+    error_message = "database_mode must be one of: external, cloudsql, selfhosted, none."
   }
 }
 
@@ -134,6 +145,55 @@ variable "cloudsql_deletion_protection" {
   type        = bool
   default     = true
   description = "Block `terraform destroy` from deleting the Cloud SQL instance. Set false before tearing down a test deployment."
+}
+
+# ---------------------------------------------------------------------------
+# Self-hosted Postgres (database_mode = "selfhosted")
+#
+# Defaults are chosen to sit inside Compute Engine's Always Free allowance.
+# Changing machine type, disk type, or disk size will start costing money;
+# preconditions in the module reject the changes that silently do so.
+# ---------------------------------------------------------------------------
+
+variable "selfhosted_zone" {
+  type        = string
+  default     = ""
+  description = "Zone for the Postgres VM. Empty derives <gcp_region>-a. Only set this if you need a specific zone within an Always Free region."
+}
+
+variable "selfhosted_machine_type" {
+  type        = string
+  default     = "e2-micro"
+  description = "Machine type for the Postgres VM. e2-micro is the only type covered by the Always Free tier — anything larger is billed at the normal rate and removes the reason to use this mode."
+}
+
+variable "selfhosted_disk_gb" {
+  type        = number
+  default     = 30
+  description = "Boot disk size in GB. 30 is the Always Free ceiling. With prompt storage enabled this fills over time, so pair it with a short spend_log_retention_days and regular pruning."
+
+  validation {
+    condition     = var.selfhosted_disk_gb >= 10 && var.selfhosted_disk_gb <= 30
+    error_message = "selfhosted_disk_gb must be between 10 and 30. Above 30 leaves the Always Free allowance; below 10 leaves no room for Postgres plus the OS."
+  }
+}
+
+variable "selfhosted_disk_type" {
+  type        = string
+  default     = "pd-standard"
+  description = "Boot disk type. Only pd-standard is free. pd-balanced and pd-ssd are billed from the first byte — a module precondition rejects them rather than letting the bill surprise you."
+}
+
+variable "selfhosted_image" {
+  type        = string
+  default     = "debian-cloud/debian-12"
+  description = "Boot image for the Postgres VM. The bootstrap script assumes a Debian-family image with apt and systemd."
+}
+
+variable "selfhosted_subnet_cidr" {
+  type        = string
+  default     = "10.8.0.0/24"
+  description = "CIDR for the VPC subnet carrying Cloud Run to Postgres. Direct VPC egress consumes an address per Cloud Run instance, so keep this comfortably larger than max_instances. Change it only if it collides with existing VPC ranges in the project."
 }
 
 # ---------------------------------------------------------------------------

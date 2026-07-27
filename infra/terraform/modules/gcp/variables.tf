@@ -41,11 +41,11 @@ variable "models" {
 
 variable "database_mode" {
   type        = string
-  description = "Control-plane database backing: \"external\" (caller supplies database_url), \"cloudsql\" (this module provisions Postgres), or \"none\" (no per-user keys, budgets, or usage history)."
+  description = "Control-plane database backing: \"external\" (caller supplies database_url), \"cloudsql\" (managed Postgres), \"selfhosted\" (Postgres on an Always Free e2-micro reached over Direct VPC egress), or \"none\" (no per-user keys, budgets, or usage history)."
 
   validation {
-    condition     = contains(["external", "cloudsql", "none"], var.database_mode)
-    error_message = "database_mode must be one of: external, cloudsql, none."
+    condition     = contains(["external", "cloudsql", "selfhosted", "none"], var.database_mode)
+    error_message = "database_mode must be one of: external, cloudsql, selfhosted, none."
   }
 }
 
@@ -150,4 +150,38 @@ variable "monthly_budget_usd" {
 variable "budget_alert_emails" {
   type        = list(string)
   description = "Email addresses notified when budget thresholds are crossed."
+}
+
+# ---------------------------------------------------------------------------
+# Self-hosted Postgres (database_mode = "selfhosted")
+# ---------------------------------------------------------------------------
+
+variable "selfhosted_zone" {
+  type        = string
+  description = "Zone for the Postgres VM. Empty derives <region>-a. Must sit inside an Always Free region for the tier to apply."
+}
+
+variable "selfhosted_machine_type" {
+  type        = string
+  description = "Machine type for the Postgres VM. Only e2-micro is covered by the Always Free allowance; anything larger is billed normally."
+}
+
+variable "selfhosted_disk_gb" {
+  type        = number
+  description = "Boot disk size in GB. The Always Free tier covers 30 GB of Standard persistent disk; a precondition rejects more."
+}
+
+variable "selfhosted_disk_type" {
+  type        = string
+  description = "Boot disk type. Only pd-standard is covered by the free allowance — pd-balanced and pd-ssd are billed from the first byte, so a precondition rejects them."
+}
+
+variable "selfhosted_image" {
+  type        = string
+  description = "Boot image for the Postgres VM. The bootstrap script assumes a Debian-family image with apt."
+}
+
+variable "selfhosted_subnet_cidr" {
+  type        = string
+  description = "CIDR for the VPC subnet carrying Cloud Run to Postgres. Direct VPC egress allocates an address per Cloud Run instance from this range, so it must comfortably exceed max_instances."
 }
