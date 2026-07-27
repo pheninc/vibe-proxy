@@ -55,6 +55,17 @@ EOF
 command -v terraform >/dev/null 2>&1 || die "terraform is required. https://developer.hashicorp.com/terraform/install"
 command -v gcloud    >/dev/null 2>&1 || die "gcloud is required. https://cloud.google.com/sdk/docs/install"
 
+# The module uses resource preconditions, which need >= 1.5. An older binary
+# fails deep in a plan with a parse error rather than saying so up front.
+TF_VERSION="$(terraform version -json 2>/dev/null |
+  sed -n 's/.*"terraform_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+if [[ -n "$TF_VERSION" ]] &&
+  [[ "$(printf '%s\n1.5.0\n' "$TF_VERSION" | sort -V | head -1)" != "1.5.0" ]] &&
+  [[ "$TF_VERSION" != "1.5.0" ]]; then
+  die "terraform >= 1.5 is required (found $TF_VERSION). https://developer.hashicorp.com/terraform/install"
+fi
+[[ -n "$TF_VERSION" ]] && note "terraform $TF_VERSION"
+
 # gcloud keeps two independent credential stores and this project needs both.
 # Checking only one lets an operator get all the way through a successful apply
 # and then fail on the first admin command, which is a miserable way to find out.
@@ -85,19 +96,46 @@ if ! gcloud auth application-default print-access-token >/dev/null 2>&1; then
   confirm "Continue anyway?" || exit 1
 fi
 
+# Reads a string value out of an existing terraform.tfvars.
+tfvar() {
+  [[ -f "$TFVARS" ]] || return 1
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$TFVARS" | head -1
+}
+
+# A failed first apply is normal — an API not yet propagated, a quota project
+# pointing elsewhere, a wrong model ID. Resuming has to be the easy path, and it
+# has to re-run the environment checks rather than skip them, since those are
+# usually what diagnoses the failure.
+RESUME=false
 if [[ -f "$TFVARS" ]]; then
-  printf '%s already exists.\n' "${TFVARS/#$REPO_ROOT\//}"
-  confirm "Overwrite it?" || { note "Keeping existing configuration. Run: terraform -chdir=infra/terraform apply"; exit 0; }
+  printf '\n%s%s already exists.%s\n\n' "$BOLD" "${TFVARS/#$REPO_ROOT\//}" "$RESET"
+  printf '  1) Re-check and deploy with it %s(resume a failed or partial apply)%s\n' "$DIM" "$RESET"
+  printf '  2) Reconfigure from scratch %s(overwrites it)%s\n' "$DIM" "$RESET"
+  printf '  3) Exit\n\n'
+
+  case "$(ask "Choose 1, 2, or 3" "1")" in
+    1) RESUME=true; note "Keeping the existing configuration; re-running environment checks." ;;
+    2) ;;
+    3) exit 0 ;;
+    *) die "Invalid choice." ;;
+  esac
 fi
 
 # ---------------------------------------------------------------------------
 head2 "1. Google Cloud project"
-note "Vertex AI token charges land on this project's billing account."
 
-DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
-[[ "$DEFAULT_PROJECT" == "(unset)" ]] && DEFAULT_PROJECT=""
-PROJECT_ID="$(ask "GCP project ID" "$DEFAULT_PROJECT")"
-[[ -n "$PROJECT_ID" ]] || die "A project ID is required."
+if [[ "$RESUME" == true ]]; then
+  PROJECT_ID="$(tfvar gcp_project_id || true)"
+  [[ -n "$PROJECT_ID" ]] || die "Could not read gcp_project_id from ${TFVARS/#$REPO_ROOT\//}. Re-run and choose option 2 to reconfigure."
+  note "Project: $PROJECT_ID (from existing configuration)"
+else
+  note "Vertex AI token charges land on this project's billing account."
+
+  DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
+  [[ "$DEFAULT_PROJECT" == "(unset)" ]] && DEFAULT_PROJECT=""
+  PROJECT_ID="$(ask "GCP project ID" "$DEFAULT_PROJECT")"
+  [[ -n "$PROJECT_ID" ]] || die "A project ID is required."
+fi
 
 gcloud projects describe "$PROJECT_ID" >/dev/null 2>&1 \
   || die "Cannot access project '$PROJECT_ID'. Check the ID and that you are logged in with an account that has access."
@@ -199,10 +237,21 @@ else
   note "Could not list enabled APIs — continuing."
 fi
 
-REGION="$(ask "Cloud Run region" "us-central1")"
-VERTEX_LOCATION="$(ask "Vertex AI region for inference" "$REGION")"
+if [[ "$RESUME" == true ]]; then
+  REGION="$(tfvar gcp_region || true)"
+  VERTEX_LOCATION="$(tfvar vertex_location || true)"
+  [[ -n "$REGION" ]] || die "Could not read gcp_region from ${TFVARS/#$REPO_ROOT\//}. Re-run and choose option 2 to reconfigure."
+  note "Region: $REGION   Vertex: ${VERTEX_LOCATION:-$REGION}"
+else
+  REGION="$(ask "Cloud Run region" "us-central1")"
+  VERTEX_LOCATION="$(ask "Vertex AI region for inference" "$REGION")"
+fi
 
 # ---------------------------------------------------------------------------
+if [[ "$RESUME" == true ]]; then
+  note "Reusing the existing configuration — skipping the setup questions."
+else
+
 head2 "2. Database"
 cat <<EOF
 Per-developer keys, spend limits, usage history, and the ability to revoke one
@@ -519,6 +568,8 @@ vertex_location rather than the wrong ID.
 EOF
 fi
 
+fi
+
 # ---------------------------------------------------------------------------
 head2 "Deploy"
 
@@ -535,9 +586,47 @@ Then create your first developer:
 EOF
 
 if confirm "Run init and apply now?"; then
-  terraform -chdir="$TF_DIR" init -input=false
-  terraform -chdir="$TF_DIR" apply
-  printf '\n%sDeployed.%s Create a developer with:\n\n  ./scripts/vibe-admin.sh user add someone@example.com\n\n' "$GREEN" "$RESET"
+  terraform -chdir="$TF_DIR" init -input=false || die "terraform init failed. Fix the error above and re-run ./setup.sh."
+
+  # Apply is retried rather than abandoned. The most common first-deploy
+  # failure is API enablement that has not finished propagating, which fixes
+  # itself on a second run — and Terraform is idempotent, so a retry resumes
+  # from whatever already succeeded rather than starting over.
+  attempt=1
+  until terraform -chdir="$TF_DIR" apply; do
+    printf '\n%sApply failed (attempt %d).%s\n\n' "$YELLOW" "$attempt" "$RESET"
+    cat <<EOF
+Most first-run failures are one of these:
+
+  ${BOLD}An API that is still propagating${RESET}
+    Google enables APIs asynchronously. Retrying usually just works.
+
+  ${BOLD}A 403 naming a project you are not deploying to${RESET}
+    That is the ADC quota project. Fix with:
+      gcloud auth application-default set-quota-project $PROJECT_ID
+
+  ${BOLD}A model ID that does not exist in your region${RESET}
+    Edit models in ${TFVARS/#$REPO_ROOT\//} and retry.
+
+Terraform is idempotent — a retry resumes from what already succeeded.
+
+EOF
+    if ((attempt >= 3)); then
+      die "Apply failed three times. Re-run ./setup.sh and choose 1 to resume once the underlying issue is resolved."
+    fi
+    confirm "Retry apply?" || {
+      note "Stopping. Re-run ./setup.sh and choose option 1 to resume — your configuration is saved."
+      exit 1
+    }
+    attempt=$((attempt + 1))
+  done
+
+  printf '\n%sDeployed.%s\n\n' "$GREEN" "$RESET"
+  printf 'Create your first developer:\n\n'
+  printf '  ./scripts/vibe-admin.sh user add someone@example.com\n\n'
+  printf 'Then send them that key along with documentation/USER.md.\n\n'
+  terraform -chdir="$TF_DIR" output -raw next_steps 2>/dev/null || true
 else
-  note "Nothing deployed. Run the commands above when ready."
+  note "Nothing deployed. Re-run ./setup.sh and choose option 1 to deploy without"
+  note "answering these questions again."
 fi
