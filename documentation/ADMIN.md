@@ -31,12 +31,19 @@ Baseline infrastructure cost is effectively zero. You pay for model tokens.
 - On your GCP project: `roles/owner`, or the combination of `roles/run.admin`,
   `roles/iam.admin`, `roles/secretmanager.admin`, and `roles/serviceusage.admin`
 
-Authenticate for Terraform:
+Authenticate. Both commands are needed — `gcloud` keeps two independent
+credential stores, and this project uses each of them:
 
 ```bash
-gcloud auth application-default login
+gcloud auth login                      # gcloud CLI itself — vibe-admin.sh reads
+                                       # your master key from Secret Manager
+gcloud auth application-default login  # Terraform
 gcloud config set project YOUR_PROJECT_ID
 ```
+
+Running only the second one is the common mistake: `terraform apply` succeeds,
+and then the first `vibe-admin.sh` command fails because it cannot reach Secret
+Manager. `setup.sh` checks for both.
 
 ---
 
