@@ -227,8 +227,43 @@ That's fine — Terraform enables it during `apply`.
 
 ## When something goes wrong
 
+**A 403 naming a project you are not deploying to.** The error looks like this,
+and the project ID in it is *not* your target:
+
+```
+Error 403: Cloud Resource Manager API has not been used in project
+some-other-project before or it is disabled.
+```
+
+This is the ADC quota project. Terraform authenticates with Application Default
+Credentials, and Google attributes API **quota** to whatever project those
+credentials name — independent of the project Terraform is managing. If your
+quota project is left pointing at some earlier project, every call is billed
+against it, and any API not enabled *there* fails with this message.
+
+Check and fix:
+
+```bash
+grep quota_project_id ~/.config/gcloud/application_default_credentials.json
+gcloud auth application-default set-quota-project YOUR_PROJECT_ID
+```
+
+Then re-run `terraform apply` — it is idempotent and resumes from what already
+succeeded. `setup.sh` checks for this mismatch before applying.
+
 **`PERMISSION_DENIED` enabling services** — billing isn't linked, or the link
 hasn't propagated. Re-check step 4 and wait a minute.
+
+**`SERVICE_DISABLED` for `cloudresourcemanager` or `serviceusage` on your own
+project** — chicken-and-egg. Terraform enables everything it needs, but cannot
+make the first call without those two already on:
+
+```bash
+gcloud services enable cloudresourcemanager.googleapis.com \
+  serviceusage.googleapis.com --project=YOUR_PROJECT_ID
+```
+
+`setup.sh` offers to do this for you.
 
 **`The project to be billed is associated with an absent billing account`** —
 the billing account was closed or unlinked. `gcloud billing accounts list` and

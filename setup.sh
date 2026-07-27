@@ -127,6 +127,78 @@ re-run:
     ;;
 esac
 
+# ---------------------------------------------------------------------------
+# ADC quota project
+#
+# Application Default Credentials carry their own quota project, and Google
+# attributes API *quota* to it — independent of the project Terraform manages.
+# When the two differ, Terraform's calls are billed against the other project,
+# and a disabled API there fails with a 403 naming a project you are not
+# deploying to. That error is genuinely baffling the first time you meet it.
+# ---------------------------------------------------------------------------
+
+adc_quota_project() {
+  local f="${GOOGLE_APPLICATION_CREDENTIALS:-${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json}"
+  [[ -f "$f" ]] || return 1
+  sed -n 's/.*"quota_project_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -1
+}
+
+ADC_QUOTA="$(adc_quota_project || true)"
+if [[ -z "$ADC_QUOTA" ]]; then
+  note "ADC has no quota project set. Terraform may emit quota warnings."
+  if confirm "Set it to $PROJECT_ID?"; then
+    gcloud auth application-default set-quota-project "$PROJECT_ID" 2>&1 | tail -2
+  fi
+elif [[ "$ADC_QUOTA" != "$PROJECT_ID" ]]; then
+  printf '\n%sADC quota project is %s, but you are deploying to %s.%s\n\n' \
+    "$YELLOW" "$ADC_QUOTA" "$PROJECT_ID" "$RESET"
+  printf 'Terraform bills API quota to the first and manages the second. Left as\n'
+  printf 'is, apply fails with a 403 naming %s — a project\n' "$ADC_QUOTA"
+  printf 'you are not deploying to.\n\n'
+  if confirm "Point ADC at $PROJECT_ID?"; then
+    gcloud auth application-default set-quota-project "$PROJECT_ID" 2>&1 | tail -2
+    ADC_QUOTA="$PROJECT_ID"
+  else
+    note "Continuing. If apply 403s naming $ADC_QUOTA, this is why."
+  fi
+else
+  note "ADC quota project matches ($ADC_QUOTA)."
+fi
+
+# ---------------------------------------------------------------------------
+# Bootstrap APIs
+#
+# Terraform enables everything it needs — but it cannot make that first call
+# without Cloud Resource Manager and Service Usage already enabled on the quota
+# project. Chicken-and-egg, and the resulting error points at the API rather
+# than at this cause.
+# ---------------------------------------------------------------------------
+
+BOOTSTRAP_APIS="cloudresourcemanager.googleapis.com serviceusage.googleapis.com"
+MISSING_APIS=""
+if ENABLED="$(gcloud services list --enabled --project="$PROJECT_ID" \
+  --format='value(config.name)' 2>/dev/null)"; then
+  for api in $BOOTSTRAP_APIS; do
+    grep -qx "$api" <<<"$ENABLED" || MISSING_APIS="$MISSING_APIS $api"
+  done
+
+  if [[ -n "$MISSING_APIS" ]]; then
+    printf '\n%sTerraform cannot start without these enabled:%s\n' "$YELLOW" "$RESET"
+    for api in $MISSING_APIS; do printf '  %s\n' "$api"; done
+    printf '\n'
+    if confirm "Enable them now?"; then
+      # shellcheck disable=SC2086
+      gcloud services enable $MISSING_APIS --project="$PROJECT_ID" 2>&1 | tail -3
+    else
+      note "Apply will fail at the first google_project_service without these."
+    fi
+  else
+    note "Bootstrap APIs are enabled."
+  fi
+else
+  note "Could not list enabled APIs — continuing."
+fi
+
 REGION="$(ask "Cloud Run region" "us-central1")"
 VERTEX_LOCATION="$(ask "Vertex AI region for inference" "$REGION")"
 
