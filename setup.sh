@@ -226,41 +226,102 @@ more than anything else you will set here.
 
 EOF
 
-# Try the live catalog first. On a brand-new project this fails — the Vertex API
-# is not enabled until Terraform runs — so it is best-effort, and the curated
-# list below is what most operators will actually use.
-LIVE_MODELS=""
-if LIVE_MODELS="$(gcloud ai model-garden models list \
-  --model-filter=gemini --limit=100 2>/dev/null \
-  | grep -oiE 'gemini[a-z0-9.-]*' | sort -u)" && [[ -n "$LIVE_MODELS" ]]; then
-  printf '%sGemini models visible in your project:%s\n' "$BOLD" "$RESET"
-  printf '%s\n' "$LIVE_MODELS" | sed 's/^/  /'
+# Reads the live publisher-model catalog. This is `model-garden`, not
+# `gcloud ai models list` — the latter returns the project's Model Registry
+# (models you uploaded yourself) and never contains Gemini.
+fetch_models() {
+  gcloud ai model-garden models list \
+    --model-filter=gemini --limit=200 --project="$PROJECT_ID" 2>/dev/null |
+    grep -oiE 'gemini[a-z0-9._-]*' |
+    tr '[:upper:]' '[:lower:]' |
+    sed 's/[._-]*$//' |
+    sort -u
+}
+
+MODEL_LIST="$(fetch_models || true)"
+
+# The catalog sits behind aiplatform.googleapis.com, which is not enabled on a
+# fresh project. Rather than fall back to a hardcoded list that goes stale —
+# precisely the failure this step exists to catch — offer to enable it.
+# Terraform enables the same API during apply, so this only moves it earlier.
+if [[ -z "$MODEL_LIST" ]]; then
+  note "The Vertex AI API is not enabled on $PROJECT_ID yet, so the live model"
+  note "catalog cannot be read. Terraform enables it during apply anyway."
   printf '\n'
-else
-  cat <<EOF
-${BOLD}Common Vertex model IDs${RESET} — Google's catalog changes often, so treat this as a
-starting point rather than gospel:
-
-  ${BOLD}Chat / edit${RESET}
-    gemini-3.6-flash        newest flash tier, strong on code
-    gemini-3.5-flash        previous flash generation
-    gemini-3.1-pro          highest quality, several times the cost
-
-  ${BOLD}Autocomplete${RESET} — keep this cheap
-    gemini-3.5-flash-lite   cheapest current lite tier
-    gemini-2.5-flash-lite   older generation, cheaper again
-
-EOF
-  note "(Could not read the live catalog — the Vertex AI API is not enabled on a"
-  note " new project until Terraform runs. Both IDs are verified after apply.)"
-  printf '\n'
+  if confirm "Enable it now, so this can show you the real list?"; then
+    printf 'Enabling aiplatform.googleapis.com (this can take a minute)...\n'
+    if gcloud services enable aiplatform.googleapis.com --project="$PROJECT_ID" 2>&1 | tail -3; then
+      MODEL_LIST="$(fetch_models || true)"
+      [[ -n "$MODEL_LIST" ]] && note "Catalog read successfully."
+    else
+      note "Could not enable it — continuing with built-in suggestions."
+    fi
+    printf '\n'
+  fi
 fi
 
-note "Any Vertex publisher model ID is accepted, not just those listed."
-printf '\n'
+if [[ -n "$MODEL_LIST" ]]; then
+  printf '%sGemini models available in %s:%s\n\n' "$BOLD" "$PROJECT_ID" "$RESET"
+else
+  MODEL_LIST="gemini-3.6-flash
+gemini-3.5-flash
+gemini-3.1-pro
+gemini-3.5-flash-lite
+gemini-2.5-flash-lite"
+  printf '%sShowing built-in suggestions, not your live catalog.%s\n' "$YELLOW" "$RESET"
+  printf 'Google changes the model list often, so verify these after deploying.\n\n'
+fi
 
-MODEL_CHAT="$(ask "Chat model" "gemini-3.6-flash")"
-MODEL_FAST="$(ask "Autocomplete model (keep this one cheap)" "gemini-3.5-flash-lite")"
+# Numbered picker. Accepts an index or any model ID typed directly, since the
+# catalog is not guaranteed to be complete.
+#
+# The menu goes to stderr and only the chosen ID to stdout — the caller reads
+# this through command substitution, which would otherwise swallow the menu
+# into the variable and display nothing.
+choose_model() {
+  local prompt="$1" default="$2" reply m i=1
+  local -a opts=()
+  while IFS= read -r m; do [[ -n "$m" ]] && opts+=("$m"); done <<<"$MODEL_LIST"
+
+  for m in "${opts[@]}"; do
+    case "$m" in
+      *lite*) printf '  %2d) %-28s %scheapest — best for autocomplete%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      *pro*) printf '  %2d) %-28s %shighest quality, several times the cost%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      *) printf '  %2d) %s\n' "$i" "$m" >&2 ;;
+    esac
+    i=$((i + 1))
+  done
+  printf '\n' >&2
+
+  local _try
+  for _try in 1 2 3; do
+    reply="$(ask "$prompt — number, or type any model ID" "$default")"
+
+    if [[ "$reply" =~ ^[0-9]+$ ]]; then
+      if ((reply >= 1 && reply <= ${#opts[@]})); then
+        printf '%s' "${opts[$((reply - 1))]}"
+        return 0
+      fi
+      # A bare number is never a valid model ID, so this is a mis-key rather
+      # than someone naming a model we haven't listed.
+      printf '  %sNo option %s — pick 1-%d, or type a model ID.%s\n' \
+        "$YELLOW" "$reply" "${#opts[@]}" "$RESET" >&2
+      continue
+    fi
+
+    [[ -n "$reply" ]] && { printf '%s' "$reply"; return 0; }
+    printf '  %sEnter a number or a model ID.%s\n' "$YELLOW" "$RESET" >&2
+  done
+
+  die "No valid model selected after 3 attempts."
+}
+
+MODEL_CHAT="$(choose_model "Chat / edit model" "gemini-3.6-flash")"
+printf '  selected: %s\n\n' "$MODEL_CHAT"
+
+printf '%sAutocomplete — keep this on a lite tier.%s\n\n' "$BOLD" "$RESET"
+MODEL_FAST="$(choose_model "Autocomplete model" "gemini-3.5-flash-lite")"
+printf '  selected: %s\n' "$MODEL_FAST"
 
 # ---------------------------------------------------------------------------
 head2 "4. Spending limits"
