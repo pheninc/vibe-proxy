@@ -53,10 +53,16 @@ covers the design decisions and the threat model.
 
 ## Requirements
 
-- A GCP project with billing enabled
+- A GCP project with **billing enabled**
 - `terraform` ≥ 1.5, `gcloud`, `jq`, `curl`
-- A free Postgres database — Neon, Supabase, and Aiven all have no-card free
-  tiers, and `setup.sh` walks you through it
+- Authenticated with **both** `gcloud auth login` and
+  `gcloud auth application-default login` — they are separate credential stores
+  and this project uses each
+- A Postgres database. The default is any provider's free tier (Neon, Supabase,
+  Aiven — no card required), which keeps baseline cost at ~$0. Cloud SQL inside
+  your own project is a one-flag alternative at ~$10–15/month.
+
+`setup.sh` checks all of the above before it changes anything.
 
 ---
 

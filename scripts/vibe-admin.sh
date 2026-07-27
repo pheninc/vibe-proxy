@@ -75,15 +75,50 @@ resolve_connection() {
 
   if [[ -z "$MASTER_KEY" ]]; then
     require gcloud
-    local secret project
+    require_gcloud_auth
+
+    local secret project err
     secret="$(tf_output master_key_secret)"
     project="$(tf_output gcp_project_id)"
     [[ -n "$secret" ]] || die "Could not determine the master key secret name from Terraform outputs."
 
+    # Capture stderr so the failure can name the actual cause. gcloud's own
+    # message is usually specific; discarding it and printing a generic
+    # "check your auth" is what makes this hard to diagnose.
+    err="$(gcloud secrets versions access latest \
+      --secret="$secret" ${project:+--project="$project"} 2>&1 >/dev/null)" || {
+      printf '%serror:%s could not read secret '\''%s'\''%s\n' \
+        "$RED" "$RESET" "$secret" "${project:+ from project $project}" >&2
+      [[ -n "$err" ]] && printf '\n%s\n' "$err" >&2
+      printf '\nLikely causes:\n' >&2
+      printf '  - your account lacks secretmanager.versions.access on this secret\n' >&2
+      printf '  - the deployment was applied from a different project\n' >&2
+      printf '  - the secret was deleted\n\n' >&2
+      printf 'To bypass Secret Manager entirely, set VIBE_PROXY_MASTER_KEY directly.\n' >&2
+      exit 1
+    }
+
     MASTER_KEY="$(gcloud secrets versions access latest \
-      --secret="$secret" ${project:+--project="$project"} 2>/dev/null)" \
-      || die "Could not read secret '${secret}' from Secret Manager. Check that you are authenticated (gcloud auth login) and hold secretmanager.versions.access on it."
+      --secret="$secret" ${project:+--project="$project"} 2>/dev/null)"
   fi
+}
+
+# gcloud's user credentials are a different store from the application-default
+# credentials Terraform uses. A deploy can succeed on ADC alone and then every
+# command here fails, so name that specifically rather than saying "check auth".
+require_gcloud_auth() {
+  local account
+  account="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -1)"
+  [[ -n "$account" ]] && return 0
+
+  die "No active gcloud account.
+
+This is separate from the application-default credentials Terraform uses — a
+deploy can succeed without it. Run:
+
+  gcloud auth login
+
+Or set VIBE_PROXY_MASTER_KEY to skip Secret Manager entirely."
 }
 
 # Reads a Secret Manager secret whose name comes from a Terraform output.

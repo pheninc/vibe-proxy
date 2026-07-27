@@ -55,9 +55,33 @@ EOF
 command -v terraform >/dev/null 2>&1 || die "terraform is required. https://developer.hashicorp.com/terraform/install"
 command -v gcloud    >/dev/null 2>&1 || die "gcloud is required. https://cloud.google.com/sdk/docs/install"
 
+# gcloud keeps two independent credential stores and this project needs both.
+# Checking only one lets an operator get all the way through a successful apply
+# and then fail on the first admin command, which is a miserable way to find out.
+#
+#   gcloud auth login                     → user credentials, used by the gcloud
+#                                           CLI itself. scripts/vibe-admin.sh
+#                                           needs this to read the master key
+#                                           out of Secret Manager.
+#   gcloud auth application-default login → ADC, used by Terraform.
+
+ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -1)"
+if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+  printf '%sNo active gcloud account.%s Run:\n\n' "$YELLOW" "$RESET"
+  printf '  gcloud auth login\n\n'
+  printf 'Without this, the deploy may succeed but `vibe-admin.sh` cannot read\n'
+  printf 'your admin key from Secret Manager afterwards.\n\n'
+  confirm "Continue anyway?" || exit 1
+else
+  note "Authenticated as $ACTIVE_ACCOUNT"
+fi
+
 if ! gcloud auth application-default print-access-token >/dev/null 2>&1; then
-  printf '%sNot authenticated for Terraform.%s Run this first:\n\n' "$YELLOW" "$RESET"
+  printf '\n%sNo application-default credentials.%s Terraform authenticates with\n' "$YELLOW" "$RESET"
+  printf 'these, separately from the account above. Run:\n\n'
   printf '  gcloud auth application-default login\n\n'
+  printf '%sIf you authenticate another way — GOOGLE_APPLICATION_CREDENTIALS, or an\n' "$DIM"
+  printf 'impersonated service account — this warning is expected.%s\n\n' "$RESET"
   confirm "Continue anyway?" || exit 1
 fi
 
@@ -77,6 +101,31 @@ PROJECT_ID="$(ask "GCP project ID" "$DEFAULT_PROJECT")"
 
 gcloud projects describe "$PROJECT_ID" >/dev/null 2>&1 \
   || die "Cannot access project '$PROJECT_ID'. Check the ID and that you are logged in with an account that has access."
+
+# `projects describe` succeeds on a project with billing disabled, so it proves
+# less than it looks. Without billing, Terraform gets partway through enabling
+# APIs and then fails — leaving resources half-created and an error that does
+# not name billing as the cause.
+BILLING_ENABLED="$(gcloud billing projects describe "$PROJECT_ID" \
+  --format='value(billingEnabled)' 2>/dev/null || true)"
+
+case "$BILLING_ENABLED" in
+  True|true)
+    note "Billing is enabled."
+    ;;
+  False|false)
+    die "Billing is not enabled on '$PROJECT_ID'.
+
+Cloud Run, Vertex AI, and Secret Manager all require it. Enable billing, then
+re-run:
+
+  https://console.cloud.google.com/billing/linkedaccount?project=$PROJECT_ID"
+    ;;
+  *)
+    note "Could not verify billing — needs the billing.projects.get permission."
+    note "If billing is off, Terraform will fail partway through enabling APIs."
+    ;;
+esac
 
 REGION="$(ask "Cloud Run region" "us-central1")"
 VERTEX_LOCATION="$(ask "Vertex AI region for inference" "$REGION")"
