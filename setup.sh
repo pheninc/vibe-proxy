@@ -216,7 +216,48 @@ esac
 
 # ---------------------------------------------------------------------------
 head2 "3. Models"
-note "Model IDs change often. These are checked against your project in a moment."
+cat <<EOF
+The proxy exposes two models: one for chat and edits, one for inline
+autocomplete.
+
+${BOLD}Autocomplete dominates the bill.${RESET} It fires on almost every pause in typing,
+generating far more requests than chat does. Keeping it on a lite tier matters
+more than anything else you will set here.
+
+EOF
+
+# Try the live catalog first. On a brand-new project this fails — the Vertex API
+# is not enabled until Terraform runs — so it is best-effort, and the curated
+# list below is what most operators will actually use.
+LIVE_MODELS=""
+if LIVE_MODELS="$(gcloud ai model-garden models list \
+  --model-filter=gemini --limit=100 2>/dev/null \
+  | grep -oiE 'gemini[a-z0-9.-]*' | sort -u)" && [[ -n "$LIVE_MODELS" ]]; then
+  printf '%sGemini models visible in your project:%s\n' "$BOLD" "$RESET"
+  printf '%s\n' "$LIVE_MODELS" | sed 's/^/  /'
+  printf '\n'
+else
+  cat <<EOF
+${BOLD}Common Vertex model IDs${RESET} — Google's catalog changes often, so treat this as a
+starting point rather than gospel:
+
+  ${BOLD}Chat / edit${RESET}
+    gemini-3.6-flash        newest flash tier, strong on code
+    gemini-3.5-flash        previous flash generation
+    gemini-3.1-pro          highest quality, several times the cost
+
+  ${BOLD}Autocomplete${RESET} — keep this cheap
+    gemini-3.5-flash-lite   cheapest current lite tier
+    gemini-2.5-flash-lite   older generation, cheaper again
+
+EOF
+  note "(Could not read the live catalog — the Vertex AI API is not enabled on a"
+  note " new project until Terraform runs. Both IDs are verified after apply.)"
+  printf '\n'
+fi
+
+note "Any Vertex publisher model ID is accepted, not just those listed."
+printf '\n'
 
 MODEL_CHAT="$(ask "Chat model" "gemini-3.6-flash")"
 MODEL_FAST="$(ask "Autocomplete model (keep this one cheap)" "gemini-3.5-flash-lite")"
@@ -303,27 +344,45 @@ printf '%sWrote %s%s %s(mode 600, gitignored)%s\n' "$GREEN" "${TFVARS/#$REPO_ROO
 head2 "Checking model availability"
 note "A wrong model ID deploys fine and then fails on every request, so check now."
 
+# `gcloud ai models list` lists the project's Model Registry — models you
+# uploaded. Gemini is a *publisher* model and never appears there, so that
+# listing reported every valid ID as missing. `model-garden models list` is the
+# surface that actually knows about publisher models.
 MODELS_OK=true
-if AVAILABLE="$(gcloud ai models list --region="$VERTEX_LOCATION" --project="$PROJECT_ID" 2>/dev/null)"; then
+if AVAILABLE="$(gcloud ai model-garden models list \
+  --model-filter=gemini --limit=200 --project="$PROJECT_ID" 2>/dev/null)"; then
   for m in "$MODEL_CHAT" "$MODEL_FAST"; do
-    if grep -q -- "$m" <<<"$AVAILABLE"; then
+    if grep -qi -- "$m" <<<"$AVAILABLE"; then
       printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$m"
     else
-      printf '  %s?%s %s — not listed in %s\n' "$YELLOW" "$RESET" "$m" "$VERTEX_LOCATION"
+      printf '  %s✗%s %s — not found in Model Garden\n' "$RED" "$RESET" "$m"
       MODELS_OK=false
     fi
   done
-else
-  note "  Could not list models (the Vertex AI API may not be enabled yet — Terraform enables it)."
-  MODELS_OK=false
-fi
+  if [[ "$MODELS_OK" != true ]]; then
+    cat <<EOF
 
-if [[ "$MODELS_OK" != true ]]; then
+${YELLOW}At least one model ID was not found.${RESET} A wrong ID applies cleanly and then
+fails every request with a 404, so it is worth correcting now — edit
+infra/terraform/terraform.tfvars before applying.
+
+If you believe the ID is right, it may not be offered in ${VERTEX_LOCATION}.
+Regional availability is uneven; vertex_location = "global" often works.
+EOF
+  fi
+else
+  note "  Skipped — the Vertex AI API is not enabled yet, which is expected on a"
+  note "  new project. Terraform enables it during apply."
   cat <<EOF
 
-${YELLOW}Could not confirm every model.${RESET} This is often fine — publisher models like
-Gemini do not always appear in that listing. If requests 404 after deploying,
-correct the IDs in infra/terraform/terraform.tfvars and re-apply.
+Verify both models after deploying:
+
+  ./scripts/vibe-admin.sh info        # confirms the proxy is up
+  curl -s "\$(terraform -chdir=infra/terraform output -raw openai_base_url)/models" \\
+    -H "Authorization: Bearer \$MASTER_KEY" | jq -r '.data[].id'
+
+A 404 on a model you believe is correct usually means the wrong
+vertex_location rather than the wrong ID.
 EOF
 fi
 

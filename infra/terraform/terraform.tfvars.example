@@ -24,7 +24,10 @@ vertex_location = "us-central1"
 #
 # VERIFY THESE IDs before your first apply. Google's model catalog changes
 # frequently and a stale ID fails at request time, not at apply time.
-#   gcloud ai models list --region=us-central1
+#   gcloud ai model-garden models list --model-filter=gemini
+#
+# (model-garden, not `gcloud ai models list` — that one lists models you
+# uploaded yourself and never includes Gemini.)
 #
 # `alias` is what developers type in their IDE. Keep a cheap flash-lite model
 # in the list: autocomplete fires constantly and will dominate your bill.

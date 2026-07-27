@@ -123,7 +123,19 @@ You can move from `none` to a database later, but existing keys are lost.
 ### Verifying your model IDs
 
 Google's model catalog changes often, and a wrong ID deploys perfectly and then
-fails on every request with an unhelpful 404. Check before you hand out keys:
+fails on every request with an unhelpful 404.
+
+List what Vertex actually offers:
+
+```bash
+gcloud ai model-garden models list --model-filter=gemini
+```
+
+Use `model-garden`, not `gcloud ai models list` — the latter lists models *you*
+uploaded to the Model Registry and never contains Gemini, so it reports every
+valid publisher ID as missing.
+
+Then check what your proxy is serving:
 
 ```bash
 curl -s "$(terraform -chdir=infra/terraform output -raw proxy_url)/v1/models" \
