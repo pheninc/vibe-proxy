@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/pheninc/vibe-proxy/security/advisories/new
+    about: Report privately. Do not open a public issue — this project handles API keys, prompt logs, and cloud IAM.
+  - name: Setting up your IDE
+    url: https://github.com/pheninc/vibe-proxy/blob/main/documentation/USER.md
+    about: Developer-facing setup for VS Code, IntelliJ, and other OpenAI-compatible extensions.
+  - name: Deploying and operating the proxy
+    url: https://github.com/pheninc/vibe-proxy/blob/main/documentation/ADMIN.md
+    about: Admin guide — deploy, add developers, set budgets, revoke access, audit usage.
