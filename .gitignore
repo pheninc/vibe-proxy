@@ -1,0 +1,41 @@
+# Terraform state — may contain secrets in plaintext. Never commit.
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+crash.log
+crash.*.log
+
+# Variable files — contain your project IDs, DB URLs, and keys.
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+
+# Terraform plan output
+*.tfplan
+plan.out
+
+# Service account keys — this project never needs one; if a file like this
+# exists you have taken a wrong turn. See docs/ARCHITECTURE.md.
+*-key.json
+*-credentials.json
+service-account*.json
+
+# Local admin state written by setup.sh / vibe-admin.sh
+.vibe-proxy/
+.env
+.env.local
+
+# Claude Code working state. Session transcripts record whatever was discussed,
+# which on an infrastructure repo means connection strings, keys, and internal
+# detail. This repository is public — none of it may be committed.
+.claude/sessions/
+.claude/worktrees/
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,95 @@
+# ---------------------------------------------------------------------------
+# vibe-proxy — root module
+#
+# Dispatches to a per-cloud module. Everything cloud-specific lives under
+# modules/<cloud>/; this file only decides which one runs and passes settings
+# through unchanged, so adding AWS later does not disturb the GCP path.
+# ---------------------------------------------------------------------------
+
+# Cross-variable checks. These run at plan time so a misconfiguration fails
+# with a readable message instead of an opaque provider error partway through
+# apply, when half the resources already exist.
+resource "terraform_data" "preflight" {
+  lifecycle {
+    precondition {
+      condition     = !(var.cloud_provider == "gcp" && var.gcp_project_id == "")
+      error_message = "gcp_project_id is required when cloud_provider = \"gcp\". Run ./setup.sh from the repo root, or set it in terraform.tfvars."
+    }
+
+    precondition {
+      condition     = !(var.database_mode == "external" && var.database_url == "")
+      error_message = <<-EOT
+        database_url is required when database_mode = "external".
+
+        Create a free Postgres database (docs/ADMIN.md has a two-minute
+        walkthrough) and paste the connection string, or switch database_mode:
+          "cloudsql" — Terraform provisions Postgres in your project (~$10-15/mo)
+          "none"     — no database, and no per-user keys, budgets, or usage history
+      EOT
+    }
+
+    precondition {
+      condition     = !(var.database_mode == "none" && var.store_prompts_in_spend_logs)
+      error_message = "store_prompts_in_spend_logs requires a database. Set database_mode to \"external\" or \"cloudsql\", or set store_prompts_in_spend_logs = false."
+    }
+
+    precondition {
+      condition     = !(var.enable_scope_guardrail && length(var.scope_denylist_terms) == 0)
+      error_message = "enable_scope_guardrail is true but scope_denylist_terms is empty, which would block nothing. Add terms, or leave the guardrail off."
+    }
+
+    precondition {
+      condition     = var.min_instances <= var.max_instances
+      error_message = "min_instances cannot exceed max_instances."
+    }
+  }
+}
+
+module "gcp" {
+  count  = var.cloud_provider == "gcp" ? 1 : 0
+  source = "./modules/gcp"
+
+  project_id      = var.gcp_project_id
+  region          = var.gcp_region
+  vertex_location = var.vertex_location
+  name_prefix     = var.name_prefix
+  labels          = var.labels
+
+  models = var.models
+
+  database_mode                = var.database_mode
+  database_url                 = var.database_url
+  cloudsql_tier                = var.cloudsql_tier
+  cloudsql_deletion_protection = var.cloudsql_deletion_protection
+
+  master_key        = var.master_key
+  admin_ui_username = var.admin_ui_username
+  admin_ui_password = var.admin_ui_password
+
+  proxy_max_budget_usd        = var.proxy_max_budget_usd
+  store_prompts_in_spend_logs = var.store_prompts_in_spend_logs
+
+  enable_scope_guardrail = var.enable_scope_guardrail
+  scope_denylist_terms   = var.scope_denylist_terms
+  scope_denial_message   = var.scope_denial_message
+
+  litellm_image           = var.litellm_image
+  min_instances           = var.min_instances
+  max_instances           = var.max_instances
+  cpu                     = var.cpu
+  memory                  = var.memory
+  request_timeout_seconds = var.request_timeout_seconds
+
+  billing_account_id  = var.billing_account_id
+  monthly_budget_usd  = var.monthly_budget_usd
+  budget_alert_emails = var.budget_alert_emails
+}
+
+# The AWS backend is not implemented. `cloud_provider` validation rejects "aws"
+# before reaching here; this block is the seam it will plug into.
+#
+# module "aws" {
+#   count  = var.cloud_provider == "aws" ? 1 : 0
+#   source = "./modules/aws"
+#   ...
+# }

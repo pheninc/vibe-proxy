@@ -1,0 +1,110 @@
+# ---------------------------------------------------------------------------
+# vibe-proxy configuration
+#
+# Copy to terraform.tfvars and edit. Never commit terraform.tfvars — it is
+# gitignored because it holds your database URL and, optionally, your admin key.
+#
+#   cp terraform.tfvars.example terraform.tfvars
+#
+# Or run ../setup.sh from the repo root, which writes this file for you.
+# ---------------------------------------------------------------------------
+
+cloud_provider = "gcp"
+
+# --- Where it runs -------------------------------------------------------
+
+gcp_project_id = "my-project-id"
+gcp_region     = "us-central1"
+
+# Vertex inference region. Not every model is available in every region; if a
+# valid model ID returns 404, try "global" or us-central1.
+vertex_location = "us-central1"
+
+# --- Models --------------------------------------------------------------
+#
+# VERIFY THESE IDs before your first apply. Google's model catalog changes
+# frequently and a stale ID fails at request time, not at apply time.
+#   gcloud ai models list --region=us-central1
+#
+# `alias` is what developers type in their IDE. Keep a cheap flash-lite model
+# in the list: autocomplete fires constantly and will dominate your bill.
+
+models = [
+  { alias = "gemini-3.6-flash", vertex_model = "gemini-3.6-flash" },
+  { alias = "gemini-3.5-flash-lite", vertex_model = "gemini-3.5-flash-lite" },
+]
+
+# --- Database ------------------------------------------------------------
+#
+# Per-user keys, budgets, usage history, and revocation all require Postgres.
+# Without it you get a single shared key and none of those.
+#
+# "external" (default) keeps baseline cost at $0. Create a free database at
+# any Postgres provider with a free tier and paste the connection string.
+# docs/ADMIN.md has the two-minute walkthrough.
+
+database_mode = "external"
+database_url  = "postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require"
+
+# Alternative: fully self-contained inside your GCP project, ~$10-15/month.
+# database_mode = "cloudsql"
+
+# Alternative: no database, no per-user controls, $0.
+# database_mode = "none"
+
+# --- Limits --------------------------------------------------------------
+
+# Applied to each developer created with `vibe-admin.sh user add`.
+default_user_max_budget_usd = 10
+default_budget_duration     = "30d"
+default_user_rpm_limit      = 120
+
+# Tokens per minute per user. The single most effective guard against a runaway
+# agent loop. 0 disables it; consider setting it once you know normal usage.
+default_user_tpm_limit = 0
+
+# Hard ceiling across the whole proxy. Once crossed, ALL requests are refused
+# until you raise it. Set this — it is what protects you if a key leaks.
+proxy_max_budget_usd = 50
+
+# --- Auditing ------------------------------------------------------------
+
+# Stores prompt and response text in your database so you can review usage.
+# This records your developers' source code. Tell them: docs/USER.md has a
+# disclosure section for that purpose.
+store_prompts_in_spend_logs = true
+
+# Vibe coding sends whole files on every request. Stored prompts fill a 0.5 GB
+# free-tier database in weeks, so keep retention tight and prune on a schedule.
+spend_log_retention_days = 30
+
+# --- Scope guardrail (best-effort, off by default) -----------------------
+#
+# Keyword matching cannot reliably separate work from non-work. It false-
+# positives on legitimate code and is easy to rephrase around. Read the notes
+# in docs/ADMIN.md before turning this on and expecting it to hold.
+
+enable_scope_guardrail = false
+# scope_denylist_terms = ["write my essay", "dating profile"]
+
+# --- Runtime -------------------------------------------------------------
+
+# 0 = pay nothing while idle, but the first request after a quiet period waits
+# several seconds for a cold start. Set to 1 if that annoys your team; that is
+# the change that turns this into a fixed monthly bill.
+min_instances = 0
+
+# Caps how fast a leaked key can scale your spend.
+max_instances = 3
+
+# Pin a specific tag for reproducible deploys, e.g. "ghcr.io/berriai/litellm:main-v1.80.0".
+# litellm_image = "ghcr.io/berriai/litellm:main-stable"
+
+# --- Billing alerts (optional) -------------------------------------------
+#
+# Needs roles/billing.costsManager on the billing account, which is separate
+# from project ownership. Leave empty to skip.
+
+# billing_account_id  = "01ABCD-234567-89EFGH"
+# monthly_budget_usd  = 50
+# budget_alert_emails = ["admin@example.com"]

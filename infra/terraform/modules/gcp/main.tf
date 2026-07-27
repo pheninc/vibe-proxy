@@ -1,0 +1,736 @@
+# ---------------------------------------------------------------------------
+# vibe-proxy — GCP backend
+#
+# Deploys LiteLLM on Cloud Run in front of Vertex AI, with per-developer
+# virtual keys, budgets, and usage auditing.
+#
+# Single-file per the canonical module shape (main.tf + variables.tf +
+# outputs.tf + README.md). Sections below in dependency order:
+#
+#   1. Locals and API enablement
+#   2. Generated credentials
+#   3. Identity and IAM
+#   4. Database (optional, Cloud SQL only)
+#   5. Secrets
+#   6. Cloud Run service
+#   7. Billing alert (optional)
+# ---------------------------------------------------------------------------
+
+terraform {
+  required_version = ">= 1.5.0"
+
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = ">= 6.0, < 8.0"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = ">= 3.5"
+    }
+  }
+}
+
+# ═══ 1-2. Locals, APIs, generated credentials ═══════════════════════════
+locals {
+  name = var.name_prefix
+
+  labels = merge({
+    managed-by = "terraform"
+    component  = "vibe-proxy"
+  }, var.labels)
+
+  has_database = var.database_mode != "none"
+  use_cloudsql = var.database_mode == "cloudsql"
+
+  # Cloud SQL is reached over a unix socket mounted by Cloud Run, so the host
+  # portion of the URL is the socket directory rather than a hostname.
+  cloudsql_database_url = local.use_cloudsql ? format(
+    "postgresql://%s:%s@localhost/%s?host=/cloudsql/%s",
+    google_sql_user.litellm[0].name,
+    random_password.database[0].result,
+    google_sql_database.litellm[0].name,
+    google_sql_database_instance.litellm[0].connection_name,
+  ) : ""
+
+  effective_database_url = local.use_cloudsql ? local.cloudsql_database_url : var.database_url
+}
+
+# ---------------------------------------------------------------------------
+# APIs
+# ---------------------------------------------------------------------------
+
+locals {
+  required_apis = concat(
+    [
+      "run.googleapis.com",
+      "iam.googleapis.com",
+      "aiplatform.googleapis.com",
+      "secretmanager.googleapis.com",
+      "cloudresourcemanager.googleapis.com",
+    ],
+    local.use_cloudsql ? ["sqladmin.googleapis.com"] : [],
+    var.billing_account_id != "" ? ["billingbudgets.googleapis.com"] : [],
+  )
+}
+
+resource "google_project_service" "required" {
+  for_each = toset(local.required_apis)
+
+  project = var.project_id
+  service = each.value
+
+  # Leave APIs enabled on destroy. Disabling them can break unrelated workloads
+  # in a shared project, which is not this module's call to make.
+  disable_on_destroy = false
+}
+
+# ---------------------------------------------------------------------------
+# Generated credentials
+#
+# Nothing here is ever written to disk. Values land in Secret Manager and are
+# read back by scripts/vibe-admin.sh on demand.
+# ---------------------------------------------------------------------------
+
+resource "random_password" "master_key" {
+  length  = 40
+  special = false
+}
+
+resource "random_password" "salt_key" {
+  length  = 40
+  special = false
+}
+
+resource "random_password" "admin_ui" {
+  length  = 24
+  special = false
+}
+
+locals {
+  master_key = var.master_key != "" ? var.master_key : "sk-${random_password.master_key.result}"
+  ui_password = (
+    var.admin_ui_password != "" ? var.admin_ui_password : random_password.admin_ui.result
+  )
+}
+
+# ═══ 3. Identity and IAM ════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
+# Identity for the proxy.
+#
+# The design goal: if the proxy's master key leaks, the blast radius is capped
+# at "someone can burn Vertex AI tokens on your bill" — never at "someone can
+# read your buckets, your source, or your other data".
+#
+# No service-account JSON keys are created or downloaded anywhere in this
+# project. Cloud Run supplies credentials to the container via the attached
+# identity, which is both safer and one fewer secret to rotate.
+# ---------------------------------------------------------------------------
+
+resource "google_service_account" "proxy" {
+  project      = var.project_id
+  account_id   = "${local.name}-sa"
+  display_name = "vibe-proxy runtime identity"
+  description  = "Runs the LiteLLM proxy on Cloud Run. Can invoke Vertex AI inference and read its own secrets; nothing else."
+
+  depends_on = [google_project_service.required]
+}
+
+# roles/aiplatform.user carries 90+ permissions, including creating and deleting
+# training jobs, pipelines, and datasets. Inference needs two permissions. This
+# custom role grants exactly those.
+resource "google_project_iam_custom_role" "vertex_inference" {
+  project = var.project_id
+  role_id = replace("${local.name}_inference", "-", "_")
+  title   = "vibe-proxy Vertex Inference"
+  stage   = "GA"
+
+  description = "Minimum permissions to run inference against Vertex AI publisher models. Deliberately excludes training, tuning, dataset, and pipeline access."
+
+  permissions = [
+    # Serves generateContent / streamGenerateContent against publisher models.
+    "aiplatform.endpoints.predict",
+    # Used by token counting, which several IDE clients call before a request
+    # to size their context window.
+    "aiplatform.endpoints.computeTokens",
+  ]
+}
+
+resource "google_project_iam_member" "proxy_inference" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.vertex_inference.id
+  member  = "serviceAccount:${google_service_account.proxy.email}"
+}
+
+resource "google_project_iam_member" "proxy_cloudsql" {
+  count = local.use_cloudsql ? 1 : 0
+
+  project = var.project_id
+  role    = "roles/cloudsql.client"
+  member  = "serviceAccount:${google_service_account.proxy.email}"
+}
+
+# ---------------------------------------------------------------------------
+# Public invocation.
+#
+# The endpoint is deliberately reachable without Google credentials: the whole
+# point is that developers configure an IDE plugin with a URL and a key, with no
+# gcloud install and no GCP identity of their own. Authentication is the LiteLLM
+# virtual key, and authorization is that key's budget, rate limit, and model
+# allowlist.
+#
+# What actually protects you here is not network reachability, it is that every
+# key is individually budgeted and individually revocable. Keep
+# proxy_max_budget_usd set.
+# ---------------------------------------------------------------------------
+
+resource "google_cloud_run_v2_service_iam_member" "public" {
+  project  = var.project_id
+  location = google_cloud_run_v2_service.proxy.location
+  name     = google_cloud_run_v2_service.proxy.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+}
+
+# ═══ 4. Database ════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
+# Optional Cloud SQL backing (database_mode = "cloudsql").
+#
+# Only created when the admin explicitly opts in. The default path is an
+# external free-tier Postgres, which keeps the deployment at near-zero baseline
+# cost; Cloud SQL exists for orgs whose policy forbids a third-party database.
+# ---------------------------------------------------------------------------
+
+resource "random_password" "database" {
+  count = local.use_cloudsql ? 1 : 0
+
+  length = 32
+  # No special characters: the password is interpolated into a Postgres URL and
+  # percent-encoding it correctly across every consumer is not worth the risk.
+  special = false
+}
+
+resource "google_sql_database_instance" "litellm" {
+  count = local.use_cloudsql ? 1 : 0
+
+  project          = var.project_id
+  name             = "${local.name}-db"
+  region           = var.region
+  database_version = "POSTGRES_16"
+
+  deletion_protection = var.cloudsql_deletion_protection
+
+  settings {
+    tier              = var.cloudsql_tier
+    availability_type = "ZONAL"
+    disk_size         = 10
+    disk_type         = "PD_HDD"
+    disk_autoresize   = true
+
+    ip_configuration {
+      # No public IP. Cloud Run reaches the instance over the Cloud SQL unix
+      # socket via the attached connector, so nothing is exposed to the
+      # internet and no authorized-network allowlist is needed.
+      ipv4_enabled = false
+      # Private IP requires a VPC peering setup that costs money and complicates
+      # first-run considerably. The socket connector works without either.
+      private_network = null
+    }
+
+    backup_configuration {
+      enabled                        = true
+      start_time                     = "03:00"
+      point_in_time_recovery_enabled = false
+      backup_retention_settings {
+        retained_backups = 7
+      }
+    }
+
+    maintenance_window {
+      day  = 7
+      hour = 4
+    }
+
+    user_labels = local.labels
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_sql_database" "litellm" {
+  count = local.use_cloudsql ? 1 : 0
+
+  project  = var.project_id
+  name     = "litellm"
+  instance = google_sql_database_instance.litellm[0].name
+}
+
+resource "google_sql_user" "litellm" {
+  count = local.use_cloudsql ? 1 : 0
+
+  project  = var.project_id
+  name     = "litellm"
+  instance = google_sql_database_instance.litellm[0].name
+  password = random_password.database[0].result
+}
+
+# ═══ 5. Secrets ═════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
+# Secrets.
+#
+# The LiteLLM config file is delivered as a Secret Manager volume rather than
+# baked into a container image. That keeps the deployment to a single
+# `terraform apply` with no docker build, no Artifact Registry, and no image to
+# rebuild when you change a model or a guardrail — and it means the config is
+# versioned and access-controlled like any other secret.
+# ---------------------------------------------------------------------------
+
+locals {
+  secret_replication_regions = [var.region]
+
+  litellm_config = templatefile("${path.module}/templates/litellm-config.yaml.tftpl", {
+    models                      = var.models
+    project_id                  = var.project_id
+    vertex_location             = var.vertex_location
+    has_database                = local.has_database
+    store_prompts_in_spend_logs = var.store_prompts_in_spend_logs
+    proxy_max_budget_usd        = var.proxy_max_budget_usd
+    request_timeout_seconds     = var.request_timeout_seconds
+    enable_scope_guardrail      = var.enable_scope_guardrail
+    scope_denylist_terms        = var.scope_denylist_terms
+    scope_denial_message        = var.scope_denial_message
+  })
+}
+
+resource "google_secret_manager_secret" "config" {
+  project   = var.project_id
+  secret_id = "${local.name}-config"
+  labels    = local.labels
+
+  replication {
+    user_managed {
+      dynamic "replicas" {
+        for_each = local.secret_replication_regions
+        content {
+          location = replicas.value
+        }
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret_version" "config" {
+  secret      = google_secret_manager_secret.config.id
+  secret_data = local.litellm_config
+}
+
+resource "google_secret_manager_secret" "master_key" {
+  project   = var.project_id
+  secret_id = "${local.name}-master-key"
+  labels    = local.labels
+
+  replication {
+    user_managed {
+      dynamic "replicas" {
+        for_each = local.secret_replication_regions
+        content {
+          location = replicas.value
+        }
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret_version" "master_key" {
+  secret      = google_secret_manager_secret.master_key.id
+  secret_data = local.master_key
+}
+
+# Encrypts provider credentials that LiteLLM persists in its database. It must
+# stay stable for the life of the deployment: rotating it makes every previously
+# stored credential undecryptable.
+resource "google_secret_manager_secret" "salt_key" {
+  project   = var.project_id
+  secret_id = "${local.name}-salt-key"
+  labels    = local.labels
+
+  replication {
+    user_managed {
+      dynamic "replicas" {
+        for_each = local.secret_replication_regions
+        content {
+          location = replicas.value
+        }
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret_version" "salt_key" {
+  secret      = google_secret_manager_secret.salt_key.id
+  secret_data = random_password.salt_key.result
+
+  lifecycle {
+    # Regenerating the salt orphans every encrypted value already in the
+    # database, so never let a diff here trigger a replacement. Not using
+    # prevent_destroy: that would also block `terraform destroy`, which people
+    # evaluating this repo legitimately need to do.
+    ignore_changes = [secret_data]
+  }
+}
+
+resource "google_secret_manager_secret" "admin_ui_password" {
+  project   = var.project_id
+  secret_id = "${local.name}-admin-ui-password"
+  labels    = local.labels
+
+  replication {
+    user_managed {
+      dynamic "replicas" {
+        for_each = local.secret_replication_regions
+        content {
+          location = replicas.value
+        }
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret_version" "admin_ui_password" {
+  secret      = google_secret_manager_secret.admin_ui_password.id
+  secret_data = local.ui_password
+}
+
+resource "google_secret_manager_secret" "database_url" {
+  count = local.has_database ? 1 : 0
+
+  project   = var.project_id
+  secret_id = "${local.name}-database-url"
+  labels    = local.labels
+
+  replication {
+    user_managed {
+      dynamic "replicas" {
+        for_each = local.secret_replication_regions
+        content {
+          location = replicas.value
+        }
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_secret_manager_secret_version" "database_url" {
+  count = local.has_database ? 1 : 0
+
+  secret      = google_secret_manager_secret.database_url[0].id
+  secret_data = local.effective_database_url
+}
+
+# ---------------------------------------------------------------------------
+# Grant the runtime identity read access to exactly these secrets — not to
+# Secret Manager project-wide.
+# ---------------------------------------------------------------------------
+
+locals {
+  proxy_secret_ids = concat(
+    [
+      google_secret_manager_secret.config.secret_id,
+      google_secret_manager_secret.master_key.secret_id,
+      google_secret_manager_secret.salt_key.secret_id,
+      google_secret_manager_secret.admin_ui_password.secret_id,
+    ],
+    local.has_database ? [google_secret_manager_secret.database_url[0].secret_id] : [],
+  )
+}
+
+resource "google_secret_manager_secret_iam_member" "proxy_access" {
+  for_each = toset(local.proxy_secret_ids)
+
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.proxy.email}"
+}
+
+# ═══ 6. Cloud Run ═══════════════════════════════════════════════════════
+resource "google_cloud_run_v2_service" "proxy" {
+  project  = var.project_id
+  name     = local.name
+  location = var.region
+  labels   = local.labels
+
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = false
+
+  template {
+    service_account = google_service_account.proxy.email
+
+    # Requests are long-lived streaming completions, so a low concurrency and a
+    # generous timeout matter more here than raw throughput.
+    max_instance_request_concurrency = 40
+    timeout                          = "${var.request_timeout_seconds}s"
+
+    scaling {
+      min_instance_count = var.min_instances
+      max_instance_count = var.max_instances
+    }
+
+    dynamic "volumes" {
+      for_each = local.use_cloudsql ? [1] : []
+      content {
+        name = "cloudsql"
+        cloud_sql_instance {
+          instances = [google_sql_database_instance.litellm[0].connection_name]
+        }
+      }
+    }
+
+    volumes {
+      name = "litellm-config"
+      secret {
+        secret = google_secret_manager_secret.config.secret_id
+        items {
+          version = "latest"
+          path    = "config.yaml"
+        }
+      }
+    }
+
+    containers {
+      image = var.litellm_image
+
+      # The image entrypoint is the `litellm` CLI, so these are its flags.
+      args = [
+        "--config", "/etc/litellm/config.yaml",
+        "--port", "4000",
+      ]
+
+      ports {
+        container_port = 4000
+      }
+
+      resources {
+        limits = {
+          cpu    = var.cpu
+          memory = var.memory
+        }
+        # Cold starts on this image are slow enough to be felt during
+        # autocomplete. The boost is free and meaningfully reduces it.
+        startup_cpu_boost = true
+        cpu_idle          = var.min_instances == 0
+      }
+
+      volume_mounts {
+        name       = "litellm-config"
+        mount_path = "/etc/litellm"
+      }
+
+      dynamic "volume_mounts" {
+        for_each = local.use_cloudsql ? [1] : []
+        content {
+          name       = "cloudsql"
+          mount_path = "/cloudsql"
+        }
+      }
+
+      env {
+        name = "LITELLM_MASTER_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.master_key.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name = "LITELLM_SALT_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.salt_key.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name  = "UI_USERNAME"
+        value = var.admin_ui_username
+      }
+
+      env {
+        name = "UI_PASSWORD"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.admin_ui_password.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.has_database ? [1] : []
+        content {
+          name = "DATABASE_URL"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.database_url[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      # Lets the admin UI persist model changes, so an admin can add a model
+      # without a Terraform round-trip.
+      dynamic "env" {
+        for_each = local.has_database ? [1] : []
+        content {
+          name  = "STORE_MODEL_IN_DB"
+          value = "True"
+        }
+      }
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+
+      # Opt out of upstream's anonymous usage reporting. An admin deploying an
+      # access-control proxy should not have to discover this after the fact.
+      env {
+        name  = "LITELLM_DONT_SHOW_FEEDBACK_BOX"
+        value = "True"
+      }
+
+      startup_probe {
+        # LiteLLM runs database migrations on first boot, which on a cold
+        # free-tier Postgres can take a while. Failing the deploy because the
+        # default 4-second probe expired is a bad first-run experience.
+        initial_delay_seconds = 15
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 24
+
+        tcp_socket {
+          port = 4000
+        }
+      }
+
+      liveness_probe {
+        period_seconds    = 30
+        timeout_seconds   = 5
+        failure_threshold = 3
+
+        http_get {
+          path = "/health/liveliness"
+          port = 4000
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.required,
+    google_secret_manager_secret_iam_member.proxy_access,
+    google_secret_manager_secret_version.config,
+  ]
+
+  lifecycle {
+    # Cloud Run rewrites client-side annotations on deploy; ignoring them keeps
+    # plans clean between applies.
+    ignore_changes = [
+      client,
+      client_version,
+      template[0].annotations["run.googleapis.com/operation-id"],
+    ]
+  }
+}
+
+# ═══ 7. Billing alert ═══════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
+# Optional GCP budget alert.
+#
+# This NOTIFIES, it does not cap. Google budget alerts are asynchronous and can
+# lag actual spend by hours — they are a smoke detector, not a circuit breaker.
+# The setting that actually stops requests is proxy_max_budget_usd, which is
+# enforced by the proxy itself before a token is ever billed.
+#
+# Requires roles/billing.costsManager on the BILLING ACCOUNT, which is a
+# separate grant from project ownership. That is why this is opt-in: many
+# admins running this repo will not have it, and a hard failure here would
+# block an otherwise working deployment.
+# ---------------------------------------------------------------------------
+
+resource "google_monitoring_notification_channel" "budget" {
+  for_each = var.billing_account_id != "" ? toset(var.budget_alert_emails) : toset([])
+
+  project      = var.project_id
+  display_name = "vibe-proxy budget alert (${each.value})"
+  type         = "email"
+
+  labels = {
+    email_address = each.value
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_billing_budget" "proxy" {
+  count = var.billing_account_id != "" ? 1 : 0
+
+  billing_account = var.billing_account_id
+  display_name    = "${local.name} monthly budget"
+
+  budget_filter {
+    projects = ["projects/${data.google_project.current.number}"]
+
+    # Scope the alert to AI Platform spend so it tracks the proxy rather than
+    # unrelated activity in a shared project.
+    services = ["services/C1F0-5E42-9F0B"] # Vertex AI / AI Platform
+  }
+
+  amount {
+    specified_amount {
+      currency_code = "USD"
+      units         = tostring(var.monthly_budget_usd)
+    }
+  }
+
+  threshold_rules {
+    threshold_percent = 0.5
+  }
+  threshold_rules {
+    threshold_percent = 0.9
+  }
+  threshold_rules {
+    threshold_percent = 1.0
+  }
+
+  dynamic "all_updates_rule" {
+    for_each = length(var.budget_alert_emails) > 0 ? [1] : []
+    content {
+      monitoring_notification_channels = [
+        for c in google_monitoring_notification_channel.budget : c.id
+      ]
+      disable_default_iam_recipients = false
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
+data "google_project" "current" {
+  project_id = var.project_id
+}

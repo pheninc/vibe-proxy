@@ -1,0 +1,613 @@
+#!/usr/bin/env bash
+#
+# vibe-admin.sh — administrator CLI for vibe-proxy.
+#
+# Manages developer access: minting keys, setting budgets, revoking access, and
+# reviewing usage. Everything here talks to the LiteLLM management API using the
+# master key, which is read from Secret Manager on demand and never written to
+# disk.
+#
+# Run `./scripts/vibe-admin.sh help` for usage.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TF_DIR="${REPO_ROOT}/infra/terraform"
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+if [[ -t 1 ]]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GREEN=$'\033[32m'
+  YELLOW=$'\033[33m'; RESET=$'\033[0m'
+else
+  BOLD=""; DIM=""; RED=""; GREEN=""; YELLOW=""; RESET=""
+fi
+
+info()  { printf '%s\n' "$*"; }
+warn()  { printf '%swarning:%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
+die()   { printf '%serror:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+ok()    { printf '%s%s%s\n' "$GREEN" "$*" "$RESET"; }
+
+# ---------------------------------------------------------------------------
+# Dependencies
+# ---------------------------------------------------------------------------
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 is required but not installed.${2:+ $2}"
+}
+
+require curl
+require jq "Install it with: brew install jq  /  apt install jq"
+
+# ---------------------------------------------------------------------------
+# Connection details
+#
+# Resolved from Terraform outputs, then Secret Manager. Override either with an
+# environment variable to run this against a deployment you did not apply from
+# this working copy.
+# ---------------------------------------------------------------------------
+
+PROXY_URL="${VIBE_PROXY_URL:-}"
+MASTER_KEY="${VIBE_PROXY_MASTER_KEY:-}"
+
+tf_output() {
+  terraform -chdir="$TF_DIR" output -raw "$1" 2>/dev/null || true
+}
+
+tf_output_json() {
+  terraform -chdir="$TF_DIR" output -json "$1" 2>/dev/null || true
+}
+
+resolve_connection() {
+  [[ -n "$PROXY_URL" && -n "$MASTER_KEY" ]] && return 0
+
+  require terraform
+  [[ -d "${TF_DIR}/.terraform" ]] || die \
+    "Terraform has not been initialised in ${TF_DIR}. Deploy first — see documentation/ADMIN.md."
+
+  if [[ -z "$PROXY_URL" ]]; then
+    PROXY_URL="$(tf_output proxy_url)"
+    [[ -n "$PROXY_URL" ]] || die \
+      "Could not read the proxy URL from Terraform outputs. Has \`terraform apply\` completed? You can also set VIBE_PROXY_URL directly."
+  fi
+
+  if [[ -z "$MASTER_KEY" ]]; then
+    require gcloud
+    local secret project
+    secret="$(tf_output master_key_secret)"
+    project="$(tf_output gcp_project_id)"
+    [[ -n "$secret" ]] || die "Could not determine the master key secret name from Terraform outputs."
+
+    MASTER_KEY="$(gcloud secrets versions access latest \
+      --secret="$secret" ${project:+--project="$project"} 2>/dev/null)" \
+      || die "Could not read secret '${secret}' from Secret Manager. Check that you are authenticated (gcloud auth login) and hold secretmanager.versions.access on it."
+  fi
+}
+
+# Reads a Secret Manager secret whose name comes from a Terraform output.
+read_secret() {
+  local secret="$1" project
+  [[ -n "$secret" ]] || return 1
+  require gcloud
+  project="$(tf_output gcp_project_id)"
+  gcloud secrets versions access latest --secret="$secret" ${project:+--project="$project"} 2>/dev/null
+}
+
+# Calls the LiteLLM management API. Prints the response body; fails loudly with
+# the server's own message rather than a bare status code, because LiteLLM's
+# errors are usually specific enough to act on.
+api() {
+  local method="$1" path="$2" body="${3:-}"
+  resolve_connection
+
+  local response status
+  if [[ -n "$body" ]]; then
+    response="$(curl -sS -w $'\n%{http_code}' -X "$method" \
+      "${PROXY_URL}${path}" \
+      -H "Authorization: Bearer ${MASTER_KEY}" \
+      -H "Content-Type: application/json" \
+      -d "$body")"
+  else
+    response="$(curl -sS -w $'\n%{http_code}' -X "$method" \
+      "${PROXY_URL}${path}" \
+      -H "Authorization: Bearer ${MASTER_KEY}")"
+  fi
+
+  status="$(tail -n1 <<<"$response")"
+  body="$(sed '$d' <<<"$response")"
+
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    printf '%serror:%s %s %s returned HTTP %s\n' "$RED" "$RESET" "$method" "$path" "$status" >&2
+    if jq -e . >/dev/null 2>&1 <<<"$body"; then
+      jq -r '.detail.error // .detail // .error.message // .' <<<"$body" >&2
+    else
+      printf '%s\n' "$body" >&2
+    fi
+    return 1
+  fi
+
+  printf '%s\n' "$body"
+}
+
+require_database() {
+  local mode
+  mode="$(tf_output database_mode)"
+  if [[ "$mode" == "none" ]]; then
+    die "This deployment was created with database_mode = \"none\", so per-user keys, budgets, and usage history do not exist. Set database_mode to \"external\" or \"cloudsql\" in terraform.tfvars and re-apply."
+  fi
+}
+
+default_of() {
+  local field="$1" fallback="$2" value
+  value="$(tf_output_json admin_defaults | jq -r ".${field} // empty" 2>/dev/null || true)"
+  printf '%s' "${value:-$fallback}"
+}
+
+# ---------------------------------------------------------------------------
+# info
+# ---------------------------------------------------------------------------
+
+cmd_info() {
+  resolve_connection
+  local ui_pass=""
+  ui_pass="$(read_secret "$(tf_output admin_ui_password_secret)" || true)"
+
+  printf '%sDeployment%s\n' "$BOLD" "$RESET"
+  printf '  Proxy URL      %s\n' "$PROXY_URL"
+  printf '  IDE apiBase    %s/v1\n' "$PROXY_URL"
+  printf '  Admin UI       %s/ui\n' "$PROXY_URL"
+  printf '  Database mode  %s\n' "$(tf_output database_mode)"
+  printf '\n%sCredentials%s %s(treat as secrets)%s\n' "$BOLD" "$RESET" "$DIM" "$RESET"
+  printf '  Master key     %s\n' "$MASTER_KEY"
+  [[ -n "$ui_pass" ]] && printf '  Admin UI pass  %s\n' "$ui_pass"
+  printf '\n%sModels%s\n' "$BOLD" "$RESET"
+  tf_output_json available_models | jq -r '.[] | "  " + .' 2>/dev/null || true
+  printf '\n'
+  cmd_health || true
+}
+
+cmd_health() {
+  resolve_connection
+  printf '%sHealth%s\n' "$BOLD" "$RESET"
+  if curl -sS -f -m 30 "${PROXY_URL}/health/liveliness" >/dev/null 2>&1; then
+    ok "  proxy is responding"
+  else
+    warn "  proxy did not respond. If min_instances = 0 this may be a cold start; retry in ~30s."
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# user
+# ---------------------------------------------------------------------------
+
+usage_user_add() {
+  cat <<'EOF'
+usage: vibe-admin.sh user add <email> [options]
+
+  --budget <usd>       Spend cap for this developer (default: from terraform.tfvars)
+  --duration <dur>     Budget reset period: 30s, 30m, 30h, 30d. Empty for never.
+  --rpm <n>            Requests per minute cap
+  --tpm <n>            Tokens per minute cap. The best guard against runaway agent loops.
+  --models <a,b>       Comma-separated model allowlist (default: all deployed models)
+  --alias <name>       Friendly key name shown in listings
+
+Prints the developer's key. It is shown ONCE and cannot be retrieved again —
+if it is lost, rotate with `user rotate`.
+EOF
+}
+
+cmd_user_add() {
+  local email="" budget="" duration="" rpm="" tpm="" models="" alias=""
+
+  # Handle help before touching Terraform, so `--help` works anywhere.
+  [[ $# -gt 0 ]] || { usage_user_add; exit 1; }
+  case "$1" in
+    -h|--help) usage_user_add; exit 0 ;;
+    -*) die "Expected an email address, got '$1'." ;;
+  esac
+
+  require_database
+  email="$1"; shift
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --budget)   budget="${2:?--budget needs a value}"; shift 2 ;;
+      --duration) duration="${2:?--duration needs a value}"; shift 2 ;;
+      --rpm)      rpm="${2:?--rpm needs a value}"; shift 2 ;;
+      --tpm)      tpm="${2:?--tpm needs a value}"; shift 2 ;;
+      --models)   models="${2:?--models needs a value}"; shift 2 ;;
+      --alias)    alias="${2:?--alias needs a value}"; shift 2 ;;
+      -h|--help)  usage_user_add; exit 0 ;;
+      *) die "Unknown option '$1'. See: vibe-admin.sh user add --help" ;;
+    esac
+  done
+
+  budget="${budget:-$(default_of max_budget_usd 10)}"
+  duration="${duration:-$(default_of budget_duration 30d)}"
+  rpm="${rpm:-$(default_of rpm_limit 120)}"
+  tpm="${tpm:-$(default_of tpm_limit 0)}"
+
+  local models_json
+  if [[ -n "$models" ]]; then
+    models_json="$(jq -cn --arg s "$models" '$s | split(",") | map(gsub("^\\s+|\\s+$";""))')"
+  else
+    models_json="$(tf_output_json admin_defaults | jq -c '.models // []')"
+    [[ -n "$models_json" && "$models_json" != "null" ]] || models_json='[]'
+  fi
+
+  # An explicit model allowlist is the strongest scope control available: a key
+  # simply cannot reach a model that is not on its list.
+  local payload
+  payload="$(jq -n \
+    --arg email "$email" \
+    --arg alias "${alias:-$email}" \
+    --arg duration "$duration" \
+    --argjson budget "$budget" \
+    --argjson rpm "$rpm" \
+    --argjson tpm "$tpm" \
+    --argjson models "$models_json" \
+    '{
+       user_email: $email,
+       user_id: $email,
+       user_alias: $alias,
+       user_role: "internal_user",
+       max_budget: $budget,
+       models: $models
+     }
+     | if $duration != "" then .budget_duration = $duration else . end
+     | if $rpm > 0 then .rpm_limit = $rpm else . end
+     | if $tpm > 0 then .tpm_limit = $tpm else . end')"
+
+  local response key
+  response="$(api POST /user/new "$payload")" || exit 1
+  key="$(jq -r '.key // empty' <<<"$response")"
+
+  [[ -n "$key" ]] || { printf '%s\n' "$response"; die "The proxy did not return a key. Response above."; }
+
+  printf '\n%sDeveloper created:%s %s\n\n' "$BOLD" "$RESET" "$email"
+  printf '  %sAPI key%s   %s%s%s\n' "$BOLD" "$RESET" "$GREEN" "$key" "$RESET"
+  printf '  apiBase   %s/v1\n' "$PROXY_URL"
+  printf '  Budget    $%s%s\n' "$budget" "${duration:+ per $duration}"
+  [[ "$rpm" -gt 0 ]] && printf '  Rate      %s requests/min\n' "$rpm"
+  [[ "$tpm" -gt 0 ]] && printf '  Tokens    %s tokens/min\n' "$tpm"
+  printf '  Models    %s\n' "$(jq -r 'if length == 0 then "all deployed models" else join(", ") end' <<<"$models_json")"
+  printf '\n%sThis key is shown once and is not recoverable.%s Send it to the developer\n' "$YELLOW" "$RESET"
+  printf 'over a private channel, along with documentation/USER.md.\n\n'
+}
+
+cmd_user_list() {
+  require_database
+  local response
+  response="$(api GET "/user/list?page_size=200")" || exit 1
+
+  # Response shape has shifted across LiteLLM versions; accept either a bare
+  # array or a paginated object rather than breaking on a minor upgrade.
+  jq -r '
+    (if type == "array" then . else (.users // .data // []) end)
+    | if length == 0 then
+        "No developers yet. Create one with: vibe-admin.sh user add <email>"
+      else
+        (["EMAIL","SPEND","BUDGET","ROLE"] | @tsv),
+        (.[] | [
+           (.user_email // .user_id // "-"),
+           ("$" + ((.spend // 0) * 100 | round / 100 | tostring)),
+           (if (.max_budget // null) == null then "unlimited" else "$" + (.max_budget | tostring) end),
+           (.user_role // "-")
+         ] | @tsv)
+      end' <<<"$response" | column -t -s $'\t'
+}
+
+cmd_user_show() {
+  require_database
+  local email="${1:?usage: vibe-admin.sh user show <email>}"
+  local response
+  response="$(api GET "/user/info?user_id=${email}")" || exit 1
+
+  jq -r '
+    .user_info as $u
+    | "Email:    " + ($u.user_email // "-"),
+      "Role:     " + ($u.user_role // "-"),
+      "Spend:    $" + (($u.spend // 0) | tostring),
+      "Budget:   " + (if ($u.max_budget // null) == null then "unlimited" else "$" + ($u.max_budget | tostring) end),
+      "Resets:   " + ($u.budget_duration // "never"),
+      "Models:   " + (if (($u.models // []) | length) == 0 then "all deployed models" else (($u.models // []) | join(", ")) end),
+      "",
+      "Keys:"
+    , (( .keys // [] )[] | "  " + (.key_alias // .key_name // "-")
+         + "  spend $" + ((.spend // 0) | tostring)
+         + (if .blocked == true then "  [BLOCKED]" else "" end))
+  ' <<<"$response"
+}
+
+# Blocks every key belonging to a developer. Blocking rather than deleting keeps
+# their spend history intact for auditing, and is reversible.
+cmd_user_block() {
+  require_database
+  local email="${1:?usage: vibe-admin.sh user block <email>}"
+  _set_block_state "$email" block
+}
+
+cmd_user_unblock() {
+  require_database
+  local email="${1:?usage: vibe-admin.sh user unblock <email>}"
+  _set_block_state "$email" unblock
+}
+
+_set_block_state() {
+  local email="$1" action="$2"
+  local response keys count=0
+  response="$(api GET "/user/info?user_id=${email}")" || exit 1
+  keys="$(jq -r '(.keys // [])[] | .token // .key // empty' <<<"$response")"
+
+  [[ -n "$keys" ]] || die "No keys found for '${email}'. Check the address with: vibe-admin.sh user list"
+
+  while IFS= read -r token; do
+    [[ -n "$token" ]] || continue
+    api POST "/key/${action}" "$(jq -cn --arg k "$token" '{key: $k}')" >/dev/null || exit 1
+    count=$((count + 1))
+  done <<<"$keys"
+
+  if [[ "$action" == "block" ]]; then
+    ok "Blocked ${count} key(s) for ${email}. Their IDE will start returning auth errors immediately."
+    info "${DIM}Spend history is preserved. Reverse with: vibe-admin.sh user unblock ${email}${RESET}"
+  else
+    ok "Unblocked ${count} key(s) for ${email}."
+  fi
+}
+
+cmd_user_budget() {
+  require_database
+  local email="${1:?usage: vibe-admin.sh user budget <email> <usd> [duration]}"
+  local amount="${2:?usage: vibe-admin.sh user budget <email> <usd> [duration]}"
+  local duration="${3:-}"
+
+  local payload
+  payload="$(jq -n --arg u "$email" --argjson b "$amount" --arg d "$duration" \
+    '{user_id: $u, max_budget: $b} | if $d != "" then .budget_duration = $d else . end')"
+
+  api POST /user/update "$payload" >/dev/null || exit 1
+  ok "Budget for ${email} set to \$${amount}${duration:+ per ${duration}}."
+}
+
+cmd_user_delete() {
+  require_database
+  local email="${1:?usage: vibe-admin.sh user delete <email>}"
+
+  printf 'This permanently deletes %s, all their keys, and their spend history.\n' "$email"
+  printf 'To keep the audit trail and only cut off access, use `user block` instead.\n\n'
+  read -r -p "Type the email address to confirm deletion: " confirm
+  [[ "$confirm" == "$email" ]] || die "Confirmation did not match. Nothing was deleted."
+
+  api POST /user/delete "$(jq -cn --arg u "$email" '{user_ids: [$u]}')" >/dev/null || exit 1
+  ok "Deleted ${email}."
+}
+
+cmd_user_rotate() {
+  require_database
+  local email="${1:?usage: vibe-admin.sh user rotate <email>}"
+  warn "Rotating blocks the developer's current key. Their IDE stops working until they paste the new one."
+  cmd_user_block "$email" >/dev/null 2>&1 || true
+
+  local response key
+  response="$(api POST /key/generate "$(jq -cn --arg u "$email" '{user_id: $u}')")" || exit 1
+  key="$(jq -r '.key // empty' <<<"$response")"
+  [[ -n "$key" ]] || die "Key generation did not return a key."
+
+  printf '\nNew key for %s:\n\n  %s%s%s\n\n' "$email" "$GREEN" "$key" "$RESET"
+}
+
+# ---------------------------------------------------------------------------
+# usage
+# ---------------------------------------------------------------------------
+
+cmd_usage_report() {
+  require_database
+  local days=7
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --days) days="${2:?--days needs a value}"; shift 2 ;;
+      *) die "Unknown option '$1'." ;;
+    esac
+  done
+
+  local start end
+  if date -v-1d >/dev/null 2>&1; then
+    start="$(date -u -v-"${days}"d +%Y-%m-%d)"   # BSD/macOS
+  else
+    start="$(date -u -d "${days} days ago" +%Y-%m-%d)"  # GNU
+  fi
+  end="$(date -u -d '+1 day' +%Y-%m-%d 2>/dev/null || date -u -v+1d +%Y-%m-%d)"
+
+  printf '%sSpend by developer, last %s day(s)%s\n\n' "$BOLD" "$days" "$RESET"
+
+  local response
+  response="$(api GET "/spend/logs?start_date=${start}&end_date=${end}")" || exit 1
+
+  jq -r '
+    (if type == "array" then . else (.data // []) end) as $logs
+    | if ($logs | length) == 0 then
+        "No requests recorded in this window."
+      else
+        ($logs
+         | group_by(.user // .end_user // "unknown")
+         | map({
+             user: (.[0].user // .[0].end_user // "unknown"),
+             requests: length,
+             spend: (map(.spend // 0) | add)
+           })
+         | sort_by(-.spend)) as $rows
+        | (["DEVELOPER","REQUESTS","SPEND"] | @tsv),
+          ($rows[] | [.user, (.requests|tostring), "$" + (.spend * 10000 | round / 10000 | tostring)] | @tsv),
+          ("TOTAL\t" + (($rows | map(.requests) | add) | tostring) + "\t$" + (($rows | map(.spend) | add) * 10000 | round / 10000 | tostring))
+      end' <<<"$response" | column -t -s $'\t'
+}
+
+cmd_usage_flagged() {
+  require_database
+  local days=7 pattern=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --days)    days="${2:?--days needs a value}"; shift 2 ;;
+      --pattern) pattern="${2:?--pattern needs a value}"; shift 2 ;;
+      *) die "Unknown option '$1'." ;;
+    esac
+  done
+
+  [[ -n "$pattern" ]] || die "usage: vibe-admin.sh usage flagged --pattern <regex> [--days N]
+
+Searches stored prompts for a case-insensitive regex and prints matches with
+who sent them and when.
+
+This is a review tool, not a detector. It finds what you already suspect. It
+will not tell you what you did not think to search for, and it cannot tell
+legitimate work from anything else — a hit on 'resume' is as likely to be a
+resume-parsing feature as anything off-topic. Read the surrounding context
+before acting on a match.
+
+Requires store_prompts_in_spend_logs = true."
+
+  local start
+  if date -v-1d >/dev/null 2>&1; then
+    start="$(date -u -v-"${days}"d +%Y-%m-%d)"
+  else
+    start="$(date -u -d "${days} days ago" +%Y-%m-%d)"
+  fi
+  local end
+  end="$(date -u -d '+1 day' +%Y-%m-%d 2>/dev/null || date -u -v+1d +%Y-%m-%d)"
+
+  local response
+  response="$(api GET "/spend/logs?start_date=${start}&end_date=${end}")" || exit 1
+
+  local matches
+  matches="$(jq -r --arg re "$pattern" '
+    (if type == "array" then . else (.data // []) end)
+    | map(
+        . as $l
+        | ((($l.messages // $l.proxy_server_request.messages // []) | tostring)) as $text
+        | select($text | test($re; "i"))
+        | {
+            when: ($l.startTime // $l.created_at // "-"),
+            user: ($l.user // $l.end_user // "unknown"),
+            excerpt: ($text | .[0:220])
+          }
+      )
+    | if length == 0 then empty else .[] |
+        "\(.when)  \(.user)\n    \(.excerpt)\n"
+      end' <<<"$response")"
+
+  if [[ -z "$matches" ]]; then
+    info "No stored prompts matched /${pattern}/i in the last ${days} day(s)."
+    info "${DIM}If you expected matches, confirm store_prompts_in_spend_logs = true and that logs have not been pruned.${RESET}"
+  else
+    printf '%sPrompts matching /%s/i, last %s day(s)%s\n\n' "$BOLD" "$pattern" "$days" "$RESET"
+    printf '%s\n' "$matches"
+  fi
+}
+
+cmd_usage_prune() {
+  require_database
+  local days
+  days="$(default_of spend_log_retention_days 30)"
+  [[ $# -gt 0 && "$1" == "--days" ]] && days="${2:?--days needs a value}"
+
+  require psql "Install the Postgres client: brew install libpq  /  apt install postgresql-client"
+
+  # LiteLLM exposes no deletion API for spend logs, so pruning runs directly
+  # against Postgres. Prefer the connection string the proxy itself uses.
+  local db_url="${VIBE_PROXY_DATABASE_URL:-}"
+  if [[ -z "$db_url" ]]; then
+    db_url="$(read_secret "$(tf_output database_url_secret)" || true)"
+  fi
+  if [[ -z "$db_url" ]]; then
+    die "Could not obtain a database connection string.
+
+Set it explicitly:
+  export VIBE_PROXY_DATABASE_URL='postgresql://...'
+
+With database_mode = \"cloudsql\" the instance has no public IP by design, so
+psql cannot reach it directly from your laptop. Start a Cloud SQL Auth Proxy
+first and point VIBE_PROXY_DATABASE_URL at localhost — see documentation/ADMIN.md."
+  fi
+
+  printf 'Deleting spend logs older than %s days.\n' "$days"
+  printf '%sThis destroys audit history permanently.%s\n\n' "$YELLOW" "$RESET"
+  read -r -p "Continue? [y/N] " confirm
+  [[ "$confirm" =~ ^[Yy]$ ]] || die "Aborted."
+
+  psql "$db_url" -v ON_ERROR_STOP=1 -c \
+    "DELETE FROM \"LiteLLM_SpendLogs\" WHERE \"startTime\" < NOW() - INTERVAL '${days} days';"
+
+  ok "Pruned spend logs older than ${days} days."
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+vibe-admin.sh — administrator CLI for vibe-proxy
+
+  info                              Proxy URL, admin credentials, models, health
+  health                            Check the proxy is responding
+
+  user add <email> [options]        Create a developer and mint their key
+  user list                         All developers with current spend
+  user show <email>                 One developer's limits, spend, and keys
+  user budget <email> <usd> [dur]   Change a developer's spend cap
+  user block <email>                Revoke access, keep audit history
+  user unblock <email>              Restore access
+  user rotate <email>               Issue a new key and block the old one
+  user delete <email>               Remove the developer and their history
+
+  usage report [--days N]           Spend per developer
+  usage flagged --pattern <regex>   Search stored prompts (review tool — read the help)
+  usage prune [--days N]            Delete spend logs past the retention window
+
+Connection details come from Terraform outputs and Secret Manager. Override with
+VIBE_PROXY_URL and VIBE_PROXY_MASTER_KEY to target another deployment.
+
+Docs: documentation/ADMIN.md
+EOF
+}
+
+main() {
+  local group="${1:-help}"; shift || true
+
+  case "$group" in
+    info)   cmd_info ;;
+    health) cmd_health ;;
+    user)
+      local action="${1:-}"; shift || true
+      case "$action" in
+        add)     cmd_user_add "$@" ;;
+        list)    cmd_user_list ;;
+        show)    cmd_user_show "$@" ;;
+        budget)  cmd_user_budget "$@" ;;
+        block)   cmd_user_block "$@" ;;
+        unblock) cmd_user_unblock "$@" ;;
+        rotate)  cmd_user_rotate "$@" ;;
+        delete)  cmd_user_delete "$@" ;;
+        ""|help) usage ;;
+        *) die "Unknown user command '$action'. See: vibe-admin.sh help" ;;
+      esac
+      ;;
+    usage)
+      local action="${1:-}"; shift || true
+      case "$action" in
+        report)  cmd_usage_report "$@" ;;
+        flagged) cmd_usage_flagged "$@" ;;
+        prune)   cmd_usage_prune "$@" ;;
+        ""|help) usage ;;
+        *) die "Unknown usage command '$action'. See: vibe-admin.sh help" ;;
+      esac
+      ;;
+    help|-h|--help) usage ;;
+    *) die "Unknown command '$group'. See: vibe-admin.sh help" ;;
+  esac
+}
+
+main "$@"

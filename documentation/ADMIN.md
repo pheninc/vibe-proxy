@@ -1,0 +1,357 @@
+# Administrator guide
+
+*Setting up your own IDE as a developer? See [USER.md](USER.md).*
+
+---
+
+## What you get
+
+One `terraform apply` produces a private, OpenAI-compatible endpoint backed by
+Vertex AI, plus the controls to run it as a shared team resource:
+
+- **Per-developer keys.** Each person gets their own; nobody touches a cloud
+  credential.
+- **Per-developer budgets** that reset on a schedule you choose. Requests are
+  refused at the cap.
+- **Rate limits** per person, in requests and tokens per minute.
+- **Model allowlists** per person — a key cannot reach a model not on its list.
+- **Usage history** by person, and optionally the prompt text itself.
+- **Instant revocation**, without disturbing anyone else.
+- **A proxy-wide spend ceiling** that holds even if a key leaks.
+
+Baseline infrastructure cost is effectively zero. You pay for model tokens.
+[COSTS.md](COSTS.md) has the arithmetic.
+
+---
+
+## Prerequisites
+
+- A GCP project with billing enabled
+- `terraform` ≥ 1.5, `gcloud`, `jq`, `curl`
+- On your GCP project: `roles/owner`, or the combination of `roles/run.admin`,
+  `roles/iam.admin`, `roles/secretmanager.admin`, and `roles/serviceusage.admin`
+
+Authenticate for Terraform:
+
+```bash
+gcloud auth application-default login
+gcloud config set project YOUR_PROJECT_ID
+```
+
+---
+
+## Deploy
+
+```bash
+git clone https://github.com/pheninc/vibe-proxy.git
+cd vibe-proxy
+./setup.sh
+```
+
+`setup.sh` asks for what can't be guessed, writes `infra/terraform/terraform.tfvars`,
+and offers to apply. To skip the prompts, copy
+`infra/terraform/terraform.tfvars.example` to `infra/terraform/terraform.tfvars`, edit it,
+and run Terraform yourself:
+
+```bash
+terraform -chdir=infra/terraform init
+terraform -chdir=infra/terraform apply
+```
+
+First apply takes a few minutes, mostly waiting on API enablement.
+
+### The database decision
+
+This is the one choice that determines both your cost and your capabilities.
+
+Per-developer keys, budgets, usage history, and revocation all live in Postgres.
+Without one, LiteLLM runs on a single shared key and none of those exist.
+
+**`external` (default, free).** You supply a connection string from any Postgres
+provider. Several have genuine free tiers — Neon, Supabase, and Aiven among them.
+Sign up, create a database, copy the connection string, paste it into
+`database_url`. Two minutes, no card, $0.
+
+The catch is storage. Free tiers are typically well under a gigabyte, and vibe
+coding sends whole files on every request, so stored prompts accumulate fast.
+Keep `spend_log_retention_days` tight and prune on a schedule — see
+[Managing log growth](#managing-log-growth).
+
+**`cloudsql` (~$10–15/month).** Terraform provisions Postgres inside your
+project. No third party, everything under your own IAM, standing monthly cost
+even when idle. Choose this when policy requires it, not by default.
+
+**`none` (free, and limited).** No database. One shared key for everyone, no
+budgets, no history, no selective revocation. Fine for a solo experiment; not
+for a team.
+
+You can move from `none` to a database later, but existing keys are lost.
+
+### Verifying your model IDs
+
+Google's model catalog changes often, and a wrong ID deploys perfectly and then
+fails on every request with an unhelpful 404. Check before you hand out keys:
+
+```bash
+curl -s "$(terraform -chdir=infra/terraform output -raw proxy_url)/v1/models" \
+  -H "Authorization: Bearer $(./scripts/vibe-admin.sh info | awk '/Master key/{print $3}')" | jq
+```
+
+Or just send a real request through a test key. If it 404s, correct `models` in
+`terraform.tfvars`, re-apply, and try `vertex_location = "global"` — regional
+model availability is uneven and is the usual culprit.
+
+---
+
+## Adding your first developer
+
+```bash
+./scripts/vibe-admin.sh user add alice@example.com
+```
+
+```
+Developer created: alice@example.com
+
+  API key   sk-Xf9...
+  apiBase   https://vibe-proxy-abc123-uc.a.run.app/v1
+  Budget    $10 per 30d
+  Rate      120 requests/min
+  Models    gemini-3.6-flash, gemini-3.5-flash-lite
+
+This key is shown once and is not recoverable.
+```
+
+Send them the key over a private channel along with [USER.md](USER.md).
+
+Override the defaults per person:
+
+```bash
+./scripts/vibe-admin.sh user add bob@example.com \
+  --budget 25 --duration 30d --rpm 200 --tpm 100000 \
+  --models gemini-3.5-flash-lite
+```
+
+`--models` is the strongest scoping control available: the key physically cannot
+reach anything you leave off the list. Restricting an intern to the cheap model
+both bounds spend and removes the temptation to use the expensive one for
+autocomplete.
+
+`--tpm` is the most effective protection against a runaway agent loop. Budgets
+stop damage after the fact; a token-per-minute cap stops it as it happens. Watch
+normal usage for a week, then set it at two or three times observed peak.
+
+---
+
+## Day-to-day
+
+```bash
+./scripts/vibe-admin.sh info                        # URL, credentials, health
+./scripts/vibe-admin.sh user list                   # everyone, with spend
+./scripts/vibe-admin.sh user show alice@example.com # limits, spend, keys
+./scripts/vibe-admin.sh usage report --days 7       # spend per person
+```
+
+There's also a web UI at `<proxy_url>/ui`, with credentials from
+`vibe-admin.sh info`. It covers the same ground and is easier for browsing.
+
+### Changing a budget
+
+```bash
+./scripts/vibe-admin.sh user budget alice@example.com 25
+./scripts/vibe-admin.sh user budget alice@example.com 25 7d   # and change the reset period
+```
+
+### Cutting off access
+
+```bash
+./scripts/vibe-admin.sh user block alice@example.com
+```
+
+Takes effect on the next request. Their spend history is preserved, and
+`user unblock` reverses it. **Prefer this to deletion** — blocking keeps the
+audit trail, and you rarely want to destroy usage records at the same moment
+you're revoking someone's access.
+
+For a leaked key where the person still needs access:
+
+```bash
+./scripts/vibe-admin.sh user rotate alice@example.com
+```
+
+To remove someone permanently, along with their history:
+
+```bash
+./scripts/vibe-admin.sh user delete alice@example.com
+```
+
+---
+
+## Auditing
+
+With `store_prompts_in_spend_logs = true`, prompts and responses are written to
+your database alongside spend records.
+
+```bash
+./scripts/vibe-admin.sh usage report --days 30
+./scripts/vibe-admin.sh usage flagged --pattern 'cover letter|dating profile' --days 30
+```
+
+Be clear-eyed about what `usage flagged` is: **a search tool, not a detector.**
+It finds what you already thought to look for. It will not surface what you
+didn't anticipate, and it cannot distinguish a developer writing a resume-parsing
+feature from one writing their own resume. Treat every hit as a prompt to read
+the context, never as a finding.
+
+If you want deeper analysis, the data is in your own Postgres and you can query
+it however you like:
+
+```sql
+SELECT "user", COUNT(*) AS requests, ROUND(SUM(spend)::numeric, 4) AS usd
+FROM "LiteLLM_SpendLogs"
+WHERE "startTime" > NOW() - INTERVAL '7 days'
+GROUP BY "user"
+ORDER BY usd DESC;
+```
+
+### Tell your team
+
+Prompt storage means recording your developers' source code and whatever else
+they type into a chat box. [USER.md](USER.md) opens with a disclosure section
+written for exactly this — send it when you hand out keys.
+
+This isn't only etiquette. In many jurisdictions, notifying employees about
+workplace monitoring is a legal obligation, and doing it up front is also what
+makes the logs useful: people who know usage is reviewed keep personal material
+out of the tool, which is the outcome you actually want.
+
+### Managing log growth
+
+Stored prompts grow quickly — whole files, on every request. On a free-tier
+database you can hit the storage ceiling in weeks, and a full database takes the
+proxy down.
+
+```bash
+./scripts/vibe-admin.sh usage prune            # honours spend_log_retention_days
+./scripts/vibe-admin.sh usage prune --days 14
+```
+
+Put this on a schedule. `usage prune` needs direct Postgres access; with
+`database_mode = "cloudsql"` the instance has no public IP, so run a Cloud SQL
+Auth Proxy first and point `VIBE_PROXY_DATABASE_URL` at localhost.
+
+---
+
+## What you can and cannot enforce
+
+Requirement-by-requirement honesty, because the gap between these two lists is
+where deployments go wrong.
+
+**Enforced by the system. These hold.**
+
+| Control | How |
+| --- | --- |
+| Who has access | Per-developer keys; block or delete revokes instantly |
+| How much each person spends | Per-key budgets; requests refused at the cap |
+| How fast they spend it | RPM and TPM limits |
+| Which models they reach | Per-key model allowlist |
+| Total exposure if a key leaks | `proxy_max_budget_usd`, plus `max_instances` |
+| What the proxy can touch in your cloud | Custom IAM role: two Vertex permissions, nothing else |
+
+**Not enforceable. Don't plan around these.**
+
+*Restricting usage to work topics.* There is no reliable technical control for
+this. `enable_scope_guardrail` does keyword matching on prompts, and keyword
+matching cannot tell work from non-work: it blocks legitimate code that happens
+to mention a term, and anyone who wants to route around it can rephrase. It is
+off by default deliberately. What actually works is the combination of a stated
+policy, disclosed logging, and small budgets — a $10 monthly cap bounds misuse
+more effectively than any filter, because it bounds *everything*.
+
+*Detecting misuse automatically.* Nothing here flags anything on its own.
+`usage flagged` searches for patterns you supply. Reviewing usage is a thing you
+do, not a thing the system does for you.
+
+*Preventing a determined user from exfiltrating their key.* The key sits in a
+config file on their laptop. Assume it can leave. This is why per-key budgets and
+a proxy-wide ceiling matter more than any other control here: they cap the damage
+rather than trying to prevent the event.
+
+---
+
+## Cost control
+
+Layered, in the order they take effect:
+
+1. **`proxy_max_budget_usd`** — the proxy refuses all requests past this. The
+   only limit that survives a leaked key. Set it.
+2. **Per-user budgets** — bound each person independently.
+3. **TPM limits** — stop a runaway loop while it's running.
+4. **`max_instances`** — caps how fast a leak can scale.
+5. **Model allowlists** — keep autocomplete on the cheap model.
+6. **GCP budget alerts** (`billing_account_id`) — notification only, and can lag
+   real spend by hours. A smoke detector, not a circuit breaker.
+
+The single highest-leverage setting is putting autocomplete on a flash-lite
+model. It fires constantly and will otherwise dominate your bill.
+
+---
+
+## Troubleshooting
+
+**Proxy won't start / revision fails health checks.** Almost always the database.
+Check the connection string, confirm the database is reachable, and confirm the
+provider hasn't suspended it for inactivity:
+
+```bash
+gcloud run services logs read vibe-proxy --region=us-central1 --limit=100
+```
+
+**Every request 404s with a model error.** Wrong model ID or wrong region. Verify
+against `/v1/models` and try `vertex_location = "global"`.
+
+**403 from Vertex.** The custom IAM role may not have propagated yet — it can
+take a minute or two after first apply. If it persists past five minutes, confirm
+the binding:
+
+```bash
+gcloud projects get-iam-policy YOUR_PROJECT_ID \
+  --flatten="bindings[].members" \
+  --filter="bindings.members:vibe-proxy-sa@"
+```
+
+**First request each morning is slow.** Cold start with `min_instances = 0`.
+Working as designed. Set `min_instances = 1` to trade money for latency.
+
+**`vibe-admin.sh` can't find the deployment.** It reads Terraform outputs, so run
+it from the repo root of the working copy you applied from. Otherwise set
+`VIBE_PROXY_URL` and `VIBE_PROXY_MASTER_KEY` directly.
+
+**A developer says their key stopped working.** Check `user show <email>` for
+`[BLOCKED]` and for spend against budget. Those two cover most cases.
+
+---
+
+## Upgrading
+
+`litellm_image` defaults to `main-stable`, which moves. For predictable
+deployments, pin a specific tag:
+
+```hcl
+litellm_image = "ghcr.io/berriai/litellm:main-v1.80.0"
+```
+
+Cloud Run keeps the previous revision, so a bad upgrade is one rollback away in
+the console.
+
+---
+
+## Tearing down
+
+```bash
+terraform -chdir=infra/terraform destroy
+```
+
+Removes everything Terraform created. With `database_mode = "cloudsql"`, set
+`cloudsql_deletion_protection = false` and re-apply first, or the instance
+survives on purpose. An external database is not touched — delete it at your
+provider.

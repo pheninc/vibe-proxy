@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+#
+# setup.sh — first-run bootstrap for vibe-proxy.
+#
+# Asks for the handful of things that cannot be guessed, writes
+# infra/terraform/terraform.tfvars, and offers to deploy. Safe to re-run: it never
+# overwrites an existing tfvars without asking.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TF_DIR="${REPO_ROOT}/infra/terraform"
+TFVARS="${TF_DIR}/terraform.tfvars"
+
+if [[ -t 1 ]]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GREEN=$'\033[32m'
+  YELLOW=$'\033[33m'; RESET=$'\033[0m'
+else
+  BOLD=""; DIM=""; RED=""; GREEN=""; YELLOW=""; RESET=""
+fi
+
+die()  { printf '%serror:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+head2() { printf '\n%s%s%s\n' "$BOLD" "$*" "$RESET"; }
+note() { printf '%s%s%s\n' "$DIM" "$*" "$RESET"; }
+
+ask() {
+  # ask <prompt> <default> -> echoes the answer
+  local prompt="$1" default="${2:-}" reply
+  if [[ -n "$default" ]]; then
+    read -r -p "$prompt [$default]: " reply </dev/tty
+    printf '%s' "${reply:-$default}"
+  else
+    read -r -p "$prompt: " reply </dev/tty
+    printf '%s' "$reply"
+  fi
+}
+
+confirm() {
+  local reply
+  read -r -p "$1 [y/N] " reply </dev/tty
+  [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+# ---------------------------------------------------------------------------
+
+cat <<EOF
+${BOLD}vibe-proxy setup${RESET}
+
+Provisions a private, OpenAI-compatible LLM endpoint your developers can point
+an IDE at, without any of them holding cloud credentials. You control who has
+access, what each of them may spend, and what you can see about how it is used.
+
+EOF
+
+command -v terraform >/dev/null 2>&1 || die "terraform is required. https://developer.hashicorp.com/terraform/install"
+command -v gcloud    >/dev/null 2>&1 || die "gcloud is required. https://cloud.google.com/sdk/docs/install"
+
+if ! gcloud auth application-default print-access-token >/dev/null 2>&1; then
+  printf '%sNot authenticated for Terraform.%s Run this first:\n\n' "$YELLOW" "$RESET"
+  printf '  gcloud auth application-default login\n\n'
+  confirm "Continue anyway?" || exit 1
+fi
+
+if [[ -f "$TFVARS" ]]; then
+  printf '%s already exists.\n' "${TFVARS/#$REPO_ROOT\//}"
+  confirm "Overwrite it?" || { note "Keeping existing configuration. Run: terraform -chdir=infra/terraform apply"; exit 0; }
+fi
+
+# ---------------------------------------------------------------------------
+head2 "1. Google Cloud project"
+note "Vertex AI token charges land on this project's billing account."
+
+DEFAULT_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
+[[ "$DEFAULT_PROJECT" == "(unset)" ]] && DEFAULT_PROJECT=""
+PROJECT_ID="$(ask "GCP project ID" "$DEFAULT_PROJECT")"
+[[ -n "$PROJECT_ID" ]] || die "A project ID is required."
+
+gcloud projects describe "$PROJECT_ID" >/dev/null 2>&1 \
+  || die "Cannot access project '$PROJECT_ID'. Check the ID and that you are logged in with an account that has access."
+
+REGION="$(ask "Cloud Run region" "us-central1")"
+VERTEX_LOCATION="$(ask "Vertex AI region for inference" "$REGION")"
+
+# ---------------------------------------------------------------------------
+head2 "2. Database"
+cat <<EOF
+Per-developer keys, spend limits, usage history, and the ability to revoke one
+person's access all live in a Postgres database. Without one you get a single
+shared key and none of those controls.
+
+  1) External Postgres  ${GREEN}free${RESET} — any provider with a free tier. Recommended.
+  2) Cloud SQL          ~\$10-15/month — self-contained in your GCP project.
+  3) None               free, but no per-user controls at all.
+
+EOF
+
+DB_CHOICE="$(ask "Choose 1, 2, or 3" "1")"
+DATABASE_URL=""
+case "$DB_CHOICE" in
+  1)
+    DATABASE_MODE="external"
+    cat <<EOF
+
+Create a free Postgres database and paste its connection string. Providers with
+a genuine free tier include Neon, Supabase, and Aiven. You want the URL that
+looks like:
+
+  postgresql://user:password@host/dbname?sslmode=require
+
+EOF
+    DATABASE_URL="$(ask "Connection string" "")"
+    [[ -n "$DATABASE_URL" ]] || die "A connection string is required for the external database mode."
+    [[ "$DATABASE_URL" == postgres* ]] || die "That does not look like a Postgres URL — it should start with postgresql:// or postgres://."
+    note "Free tiers are storage-limited. Stored prompts fill them quickly; keep spend_log_retention_days tight."
+    ;;
+  2)
+    DATABASE_MODE="cloudsql"
+    printf '\n%sThis carries a standing monthly cost even when idle.%s\n' "$YELLOW" "$RESET"
+    confirm "Continue with Cloud SQL?" || die "Aborted. Re-run and pick option 1 for a free database."
+    ;;
+  3)
+    DATABASE_MODE="none"
+    printf '\n%sWithout a database you cannot:%s\n' "$YELLOW" "$RESET"
+    printf '  - give each developer their own key or budget\n'
+    printf '  - see who spent what\n'
+    printf '  - revoke one person without rotating everyone else\n\n'
+    confirm "Continue without a database?" || die "Aborted. Re-run and pick option 1."
+    ;;
+  *) die "Invalid choice '$DB_CHOICE'." ;;
+esac
+
+# ---------------------------------------------------------------------------
+head2 "3. Models"
+note "Model IDs change often. These are checked against your project in a moment."
+
+MODEL_CHAT="$(ask "Chat model" "gemini-3.6-flash")"
+MODEL_FAST="$(ask "Autocomplete model (keep this one cheap)" "gemini-3.5-flash-lite")"
+
+# ---------------------------------------------------------------------------
+head2 "4. Spending limits"
+
+PROXY_BUDGET="$(ask "Hard cap across the whole proxy, USD (0 = none)" "50")"
+USER_BUDGET="$(ask "Default cap per developer, USD" "10")"
+BUDGET_DURATION="$(ask "How often each developer's cap resets" "30d")"
+
+if [[ "$PROXY_BUDGET" == "0" ]]; then
+  printf '\n%sNo proxy-wide cap.%s If a key leaks, spend is bounded only by per-user\n' "$YELLOW" "$RESET"
+  printf 'budgets and max_instances. Consider setting one.\n'
+fi
+
+# ---------------------------------------------------------------------------
+head2 "5. Auditing"
+cat <<EOF
+Storing prompts lets you review what the proxy is actually used for. It also
+means recording your developers' source code and anything else they type.
+
+Tell your team if you enable this. documentation/USER.md contains a disclosure section
+written for that purpose, and in many places notifying people about monitoring
+of this kind is a legal requirement, not a courtesy.
+
+EOF
+
+STORE_PROMPTS="false"
+if [[ "$DATABASE_MODE" != "none" ]]; then
+  if confirm "Store prompts and responses for auditing?"; then
+    STORE_PROMPTS="true"
+  fi
+else
+  note "Skipped — prompt storage requires a database."
+fi
+
+RETENTION="$(ask "Days to keep usage logs" "30")"
+
+# ---------------------------------------------------------------------------
+head2 "6. Cold starts"
+cat <<EOF
+With no warm instance you pay nothing while idle, but the first request after a
+quiet spell waits several seconds. That is fine for chat and noticeable during
+tab-autocomplete.
+
+EOF
+
+MIN_INSTANCES=0
+if confirm "Keep one instance warm? (removes the delay, adds a fixed monthly cost)"; then
+  MIN_INSTANCES=1
+fi
+
+# ---------------------------------------------------------------------------
+head2 "Writing configuration"
+
+{
+  printf '# Generated by setup.sh on %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf '# Edit freely; re-running setup.sh will ask before overwriting.\n\n'
+  printf 'cloud_provider  = "gcp"\n'
+  printf 'gcp_project_id  = "%s"\n' "$PROJECT_ID"
+  printf 'gcp_region      = "%s"\n' "$REGION"
+  printf 'vertex_location = "%s"\n\n' "$VERTEX_LOCATION"
+  printf 'models = [\n'
+  printf '  { alias = "%s", vertex_model = "%s" },\n' "$MODEL_CHAT" "$MODEL_CHAT"
+  printf '  { alias = "%s", vertex_model = "%s" },\n' "$MODEL_FAST" "$MODEL_FAST"
+  printf ']\n\n'
+  printf 'database_mode = "%s"\n' "$DATABASE_MODE"
+  [[ -n "$DATABASE_URL" ]] && printf 'database_url  = "%s"\n' "$DATABASE_URL"
+  printf '\n'
+  printf 'proxy_max_budget_usd        = %s\n' "$PROXY_BUDGET"
+  printf 'default_user_max_budget_usd = %s\n' "$USER_BUDGET"
+  printf 'default_budget_duration     = "%s"\n\n' "$BUDGET_DURATION"
+  printf 'store_prompts_in_spend_logs = %s\n' "$STORE_PROMPTS"
+  printf 'spend_log_retention_days    = %s\n\n' "$RETENTION"
+  printf 'min_instances = %s\n' "$MIN_INSTANCES"
+  printf 'max_instances = 3\n'
+} > "$TFVARS"
+
+chmod 600 "$TFVARS"
+printf '%sWrote %s%s %s(mode 600, gitignored)%s\n' "$GREEN" "${TFVARS/#$REPO_ROOT\//}" "$RESET" "$DIM" "$RESET"
+
+# ---------------------------------------------------------------------------
+head2 "Checking model availability"
+note "A wrong model ID deploys fine and then fails on every request, so check now."
+
+MODELS_OK=true
+if AVAILABLE="$(gcloud ai models list --region="$VERTEX_LOCATION" --project="$PROJECT_ID" 2>/dev/null)"; then
+  for m in "$MODEL_CHAT" "$MODEL_FAST"; do
+    if grep -q -- "$m" <<<"$AVAILABLE"; then
+      printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$m"
+    else
+      printf '  %s?%s %s — not listed in %s\n' "$YELLOW" "$RESET" "$m" "$VERTEX_LOCATION"
+      MODELS_OK=false
+    fi
+  done
+else
+  note "  Could not list models (the Vertex AI API may not be enabled yet — Terraform enables it)."
+  MODELS_OK=false
+fi
+
+if [[ "$MODELS_OK" != true ]]; then
+  cat <<EOF
+
+${YELLOW}Could not confirm every model.${RESET} This is often fine — publisher models like
+Gemini do not always appear in that listing. If requests 404 after deploying,
+correct the IDs in infra/terraform/terraform.tfvars and re-apply.
+EOF
+fi
+
+# ---------------------------------------------------------------------------
+head2 "Deploy"
+
+cat <<EOF
+Next:
+
+  terraform -chdir=infra/terraform init
+  terraform -chdir=infra/terraform apply
+
+Then create your first developer:
+
+  ./scripts/vibe-admin.sh user add someone@example.com
+
+EOF
+
+if confirm "Run init and apply now?"; then
+  terraform -chdir="$TF_DIR" init -input=false
+  terraform -chdir="$TF_DIR" apply
+  printf '\n%sDeployed.%s Create a developer with:\n\n  ./scripts/vibe-admin.sh user add someone@example.com\n\n' "$GREEN" "$RESET"
+else
+  note "Nothing deployed. Run the commands above when ready."
+fi

@@ -1,0 +1,346 @@
+# ---------------------------------------------------------------------------
+# Cloud selection
+# ---------------------------------------------------------------------------
+
+variable "cloud_provider" {
+  type        = string
+  default     = "gcp"
+  description = "Which cloud backs the proxy. Only \"gcp\" is implemented today; \"aws\" (Bedrock + App Runner) is stubbed in modules/aws."
+
+  validation {
+    condition     = contains(["gcp", "aws"], var.cloud_provider)
+    error_message = "cloud_provider must be \"gcp\" or \"aws\"."
+  }
+
+  validation {
+    condition     = var.cloud_provider != "aws"
+    error_message = "The AWS backend is not implemented yet. See modules/aws/README.md for the module contract it must satisfy, and track it before setting this to \"aws\"."
+  }
+}
+
+variable "name_prefix" {
+  type        = string
+  default     = "vibe-proxy"
+  description = "Prefix applied to every created resource name. Change it if you deploy more than one instance into the same project."
+
+  validation {
+    condition     = can(regex("^[a-z]([-a-z0-9]{0,18}[a-z0-9])?$", var.name_prefix))
+    error_message = "name_prefix must be lowercase alphanumeric with hyphens, start with a letter, and be at most 20 characters (Cloud Run service names are length-limited)."
+  }
+}
+
+# ---------------------------------------------------------------------------
+# GCP placement
+# ---------------------------------------------------------------------------
+
+variable "gcp_project_id" {
+  type        = string
+  default     = ""
+  description = "GCP project that hosts the proxy and is billed for Vertex AI tokens. Required when cloud_provider = \"gcp\"."
+}
+
+variable "gcp_region" {
+  type        = string
+  default     = "us-central1"
+  description = "Region for Cloud Run (and Cloud SQL, if database_mode = \"cloudsql\")."
+}
+
+variable "vertex_location" {
+  type        = string
+  default     = "us-central1"
+  description = "Vertex AI region used for inference. Not every model is in every region — if you get a 404 on a valid model ID, this is usually why. \"global\" is accepted by Vertex for several Gemini models and often has the best availability."
+}
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+
+variable "models" {
+  type = list(object({
+    alias        = string
+    vertex_model = string
+  }))
+
+  default = [
+    { alias = "gemini-3.6-flash", vertex_model = "gemini-3.6-flash" },
+    { alias = "gemini-3.5-flash-lite", vertex_model = "gemini-3.5-flash-lite" },
+  ]
+
+  description = <<-EOT
+    Models exposed through the proxy. `alias` is what developers put in their IDE
+    config; `vertex_model` is the Vertex AI publisher model ID.
+
+    VERIFY THESE IDs before your first apply — Google's catalog moves fast and a
+    stale ID fails at request time with an unhelpful 404. Check with:
+      gcloud ai models list --region=<vertex_location>
+    or the Vertex AI model reference. Keep at least one cheap flash-lite model in
+    the list for autocomplete, which fires constantly and dominates token spend.
+  EOT
+
+  validation {
+    condition     = length(var.models) > 0
+    error_message = "At least one model must be defined, otherwise the proxy starts with an empty model_list and every request 400s."
+  }
+
+  validation {
+    condition     = length(distinct([for m in var.models : m.alias])) == length(var.models)
+    error_message = "Model aliases must be unique."
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Database — required for per-user keys, budgets, usage history, revocation
+# ---------------------------------------------------------------------------
+
+variable "database_mode" {
+  type        = string
+  default     = "external"
+  description = <<-EOT
+    Where the LiteLLM control-plane database lives. This is the single biggest
+    cost decision in the project.
+
+      "external" — you supply database_url from any Postgres provider. Free tiers
+                   (Neon, Supabase, Aiven) cost $0 and keep the whole deployment
+                   at near-zero baseline. This is the default.
+      "cloudsql" — Terraform provisions Cloud SQL Postgres inside your project.
+                   Fully self-contained and no third party, but carries a real
+                   monthly floor (~$10-15). Choose this only if policy requires
+                   data to stay in your own cloud.
+      "none"     — no database. The proxy runs on a single shared key with no
+                   per-user budgets, no usage history, and no revocation. Costs
+                   nothing but gives up requirements that most teams need.
+  EOT
+
+  validation {
+    condition     = contains(["external", "cloudsql", "none"], var.database_mode)
+    error_message = "database_mode must be one of: external, cloudsql, none."
+  }
+}
+
+variable "database_url" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Postgres connection string, required when database_mode = \"external\". Format: postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require"
+}
+
+variable "cloudsql_tier" {
+  type        = string
+  default     = "db-f1-micro"
+  description = "Cloud SQL machine tier, used only when database_mode = \"cloudsql\". db-f1-micro is the cheapest and is not covered by the Cloud SQL SLA."
+}
+
+variable "cloudsql_deletion_protection" {
+  type        = bool
+  default     = true
+  description = "Block `terraform destroy` from deleting the Cloud SQL instance. Set false before tearing down a test deployment."
+}
+
+# ---------------------------------------------------------------------------
+# Access control
+# ---------------------------------------------------------------------------
+
+variable "master_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Admin key for the proxy. Grants full control: minting keys, reading everyone's prompts, changing budgets. Leave empty to have Terraform generate one (recommended) and read it back with `scripts/vibe-admin.sh info`. Must start with \"sk-\" if you set it yourself."
+
+  validation {
+    condition     = var.master_key == "" || startswith(var.master_key, "sk-")
+    error_message = "master_key must start with \"sk-\" (LiteLLM requires this prefix)."
+  }
+}
+
+variable "admin_ui_password" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Password for the LiteLLM admin UI at <proxy_url>/ui. Leave empty to auto-generate."
+}
+
+variable "admin_ui_username" {
+  type        = string
+  default     = "admin"
+  description = "Username for the LiteLLM admin UI."
+}
+
+# Network-level IP allowlisting is intentionally not offered. It requires an
+# external HTTPS load balancer plus Cloud Armor (~$20+/month before a single
+# request), which would defeat the near-zero-cost goal, and it does not fit
+# developers working from laptops and home networks. Authentication here is the
+# per-developer virtual key; authorization is that key's budget, rate limit, and
+# model allowlist. See docs/ARCHITECTURE.md for the threat model.
+
+# ---------------------------------------------------------------------------
+# Default limits applied to newly created users
+# ---------------------------------------------------------------------------
+
+variable "default_user_max_budget_usd" {
+  type        = number
+  default     = 10
+  description = "Default spend cap per user, in USD, applied by `vibe-admin.sh user add` unless overridden. Requests are refused once a user exceeds it."
+}
+
+variable "default_budget_duration" {
+  type        = string
+  default     = "30d"
+  description = "How often a user's spend counter resets. LiteLLM duration string: 30s, 30m, 30h, 30d. Set to empty for a lifetime budget that never resets."
+}
+
+variable "default_user_rpm_limit" {
+  type        = number
+  default     = 120
+  description = "Default requests-per-minute cap per user. Tab-autocomplete is bursty, so do not set this too low. 0 disables the limit."
+}
+
+variable "default_user_tpm_limit" {
+  type        = number
+  default     = 0
+  description = "Default tokens-per-minute cap per user. 0 disables the limit. A TPM cap is the most effective guard against a runaway agent loop burning budget."
+}
+
+variable "proxy_max_budget_usd" {
+  type        = number
+  default     = 0
+  description = "Hard spend ceiling across the entire proxy, in USD. Acts as a circuit breaker if a key leaks: once hit, the proxy refuses ALL requests until you raise it. 0 disables. Set this even if you trust every user — it is the only limit that survives a leaked key."
+}
+
+# ---------------------------------------------------------------------------
+# Auditing
+# ---------------------------------------------------------------------------
+
+variable "store_prompts_in_spend_logs" {
+  type        = bool
+  default     = true
+  description = <<-EOT
+    Record full prompt and response text in your Postgres spend logs, so
+    `vibe-admin.sh usage flagged` can review what the proxy was actually used
+    for. Required for any meaningful content auditing.
+
+    This means you are storing your developers' source code, and whatever else
+    they type into a chat box, in a database you control. Tell them — docs/USER.md
+    contains a disclosure section written for exactly this purpose, and in several
+    jurisdictions notifying employees about this kind of monitoring is not
+    optional. It also consumes database storage quickly; see spend_log_retention_days.
+  EOT
+}
+
+variable "spend_log_retention_days" {
+  type        = number
+  default     = 30
+  description = "How long `vibe-admin.sh usage prune` keeps spend logs. Vibe coding sends whole files on every request, so stored prompts fill a 0.5 GB free-tier database in weeks. Keep this tight and run prune on a schedule."
+
+  validation {
+    condition     = var.spend_log_retention_days >= 1
+    error_message = "spend_log_retention_days must be at least 1."
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Scope guardrail (best-effort — read the caveats in docs/ADMIN.md)
+# ---------------------------------------------------------------------------
+
+variable "enable_scope_guardrail" {
+  type        = bool
+  default     = false
+  description = <<-EOT
+    Turn on a pre-call guardrail that refuses requests containing any term in
+    scope_denylist_terms.
+
+    Off by default, and deliberately so. Keyword matching cannot reliably tell
+    "work coding" from "not work coding": it produces false positives on
+    legitimate code (a denylist entry like "resume" blocks anyone editing a
+    resume-parser) and is trivially avoided by rephrasing. Model allowlists,
+    budgets, and after-the-fact review are the controls that actually hold. Treat
+    this as a speed bump that documents intent, not as enforcement.
+  EOT
+}
+
+variable "scope_denylist_terms" {
+  type        = list(string)
+  default     = []
+  description = "Lowercase substrings that cause a request to be refused when enable_scope_guardrail is true. Matched against prompt text."
+}
+
+variable "scope_denial_message" {
+  type        = string
+  default     = "This proxy is provisioned for work on company projects. If this request was legitimate, ask your administrator to adjust the policy."
+  description = "Message returned to the developer when the scope guardrail blocks a request."
+}
+
+# ---------------------------------------------------------------------------
+# Runtime sizing
+# ---------------------------------------------------------------------------
+
+variable "litellm_image" {
+  type        = string
+  default     = "ghcr.io/berriai/litellm:main-stable"
+  description = "Container image for the proxy. Pin to a specific tag (e.g. main-v1.xx.x) for reproducible deployments; main-stable tracks upstream releases and can change under you."
+}
+
+variable "min_instances" {
+  type        = number
+  default     = 0
+  description = <<-EOT
+    Warm Cloud Run instances. 0 means you pay nothing while idle but the first
+    request after a quiet period pays a cold start — the LiteLLM image is large,
+    so expect several seconds. That is fine for chat and irritating for
+    tab-autocomplete.
+
+    Set to 1 if the delay bothers your team; that is the one setting here that
+    converts this from a near-zero-cost deployment into a fixed monthly bill.
+  EOT
+}
+
+variable "max_instances" {
+  type        = number
+  default     = 3
+  description = "Cap on concurrent Cloud Run instances. Doubles as a crude rate limiter: a leaked key cannot scale your bill past what this many instances can push."
+}
+
+variable "cpu" {
+  type        = string
+  default     = "1"
+  description = "vCPU per Cloud Run instance."
+}
+
+variable "memory" {
+  type        = string
+  default     = "2Gi"
+  description = "Memory per Cloud Run instance. LiteLLM is not happy below 1Gi once the database client is loaded."
+}
+
+variable "request_timeout_seconds" {
+  type        = number
+  default     = 600
+  description = "Cloud Run request timeout. Must comfortably exceed the longest streaming completion you expect, or long agent turns get cut off mid-stream."
+}
+
+# ---------------------------------------------------------------------------
+# Billing alerts (optional — needs billing-account level permission)
+# ---------------------------------------------------------------------------
+
+variable "billing_account_id" {
+  type        = string
+  default     = ""
+  description = "Billing account ID (e.g. 01ABCD-234567-89EFGH) used to create a budget alert. Leave empty to skip. Creating budgets requires roles/billing.costsManager on the BILLING ACCOUNT, which is a separate grant from project ownership — many admins do not have it, so this is opt-in."
+}
+
+variable "monthly_budget_usd" {
+  type        = number
+  default     = 50
+  description = "Threshold for the GCP budget alert, when billing_account_id is set. This alert NOTIFIES, it does not cap spend — proxy_max_budget_usd is the setting that actually stops requests."
+}
+
+variable "budget_alert_emails" {
+  type        = list(string)
+  default     = []
+  description = "Email addresses notified when budget thresholds are crossed."
+}
+
+variable "labels" {
+  type        = map(string)
+  default     = {}
+  description = "Extra labels applied to created resources, merged with the module's own."
+}
