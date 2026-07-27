@@ -26,10 +26,16 @@ Baseline infrastructure cost is effectively zero. You pay for model tokens.
 
 ## Prerequisites
 
+> **New to Google Cloud, or don't have a project yet?**
+> [GCP-SETUP.md](GCP-SETUP.md) walks through it from nothing — installing
+> `gcloud`, creating a project, linking billing, and the two logins. About ten
+> minutes. Come back here after.
+
 - A GCP project with billing enabled
 - `terraform` ≥ 1.5, `gcloud`, `jq`, `curl`
 - On your GCP project: `roles/owner`, or the combination of `roles/run.admin`,
   `roles/iam.admin`, `roles/secretmanager.admin`, and `roles/serviceusage.admin`
+  (plus `roles/cloudsql.admin` for `database_mode = "cloudsql"`)
 
 Authenticate. Both commands are needed — `gcloud` keeps two independent
 credential stores, and this project uses each of them:
