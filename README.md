@@ -62,7 +62,13 @@ covers the design decisions and the threat model.
   Aiven — no card required), which keeps baseline cost at ~$0. Cloud SQL inside
   your own project is a one-flag alternative at ~$10–15/month.
 
-`setup.sh` checks all of the above before it changes anything.
+**Never used Google Cloud, or don't have a project yet?**
+[GCP-SETUP.md](documentation/GCP-SETUP.md) takes you from nothing to ready in
+about ten minutes — installing `gcloud`, creating a project, linking billing,
+and why there are two different login commands.
+
+`setup.sh` re-checks all of it and stops before changing anything if something
+is missing.
 
 ---
 
@@ -70,6 +76,7 @@ covers the design decisions and the threat model.
 
 | | |
 | --- | --- |
+| [**GCP-SETUP.md**](documentation/GCP-SETUP.md) | First time on Google Cloud — install, project, billing, auth |
 | [**ADMIN.md**](documentation/ADMIN.md) | Deploy, add developers, set budgets, revoke access, audit usage |
 | [**USER.md**](documentation/USER.md) | IDE setup for developers — hand this to your team |
 | [**ARCHITECTURE.md**](documentation/ARCHITECTURE.md) | Design decisions and threat model |
