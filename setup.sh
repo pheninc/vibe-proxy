@@ -166,41 +166,160 @@ re-run:
 esac
 
 # ---------------------------------------------------------------------------
-# ADC quota project
+# Quota project
 #
-# Application Default Credentials carry their own quota project, and Google
-# attributes API *quota* to it — independent of the project Terraform manages.
-# When the two differ, Terraform's calls are billed against the other project,
-# and a disabled API there fails with a 403 naming a project you are not
-# deploying to. That error is genuinely baffling the first time you meet it.
+# Credentials carry their own quota project, and Google attributes API *quota*
+# to it — independent of the project Terraform manages. When that project has
+# Cloud Resource Manager disabled, apply fails with a 403 naming a project you
+# are not deploying to. Genuinely baffling the first time you meet it.
+#
+# Two things make this worth *probing* rather than comparing strings:
+#
+#   1. The value has more than one source, and the file is the weakest of them.
+#      GOOGLE_CLOUD_QUOTA_PROJECT overrides it, so `gcloud auth
+#      application-default set-quota-project` can succeed, write the file, print
+#      success, and change nothing at all. A check that reads only the file then
+#      reports a match while every call is billed somewhere else — a green light
+#      on the exact condition it exists to catch.
+#   2. A mismatch is not automatically fatal. A different quota project with CRM
+#      enabled works fine. Warning on difference alone cries wolf.
+#
+# So resolve the value the way the SDK does, then make the call Terraform opens
+# with and believe the result. Resolution still matters — curl has no ADC logic
+# of its own, and we need it to explain and to fix — but the verdict is the
+# API's, not ours.
 # ---------------------------------------------------------------------------
 
-adc_quota_project() {
+QUOTA_PROJECT=""
+QUOTA_SOURCE=""
+
+# Mirrors the provider's precedence: environment first, ADC file second. This
+# ordering is not a preference — it is a copy of what the SDK does, because the
+# point is to predict it.
+resolve_quota_project() {
+  QUOTA_PROJECT=""
+  QUOTA_SOURCE=""
+  if [[ -n "${GOOGLE_CLOUD_QUOTA_PROJECT:-}" ]]; then
+    QUOTA_PROJECT="$GOOGLE_CLOUD_QUOTA_PROJECT"
+    QUOTA_SOURCE="env"
+    return 0
+  fi
   local f="${GOOGLE_APPLICATION_CREDENTIALS:-${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json}"
-  [[ -f "$f" ]] || return 1
-  sed -n 's/.*"quota_project_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -1
+  [[ -f "$f" ]] || return 0
+  QUOTA_PROJECT="$(sed -n 's/.*"quota_project_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -1)"
+  [[ -n "$QUOTA_PROJECT" ]] && QUOTA_SOURCE="file"
+  return 0
 }
 
-ADC_QUOTA="$(adc_quota_project || true)"
-if [[ -z "$ADC_QUOTA" ]]; then
-  note "ADC has no quota project set. Terraform may emit quota warnings."
-  if confirm "Set it to $PROJECT_ID?"; then
-    gcloud auth application-default set-quota-project "$PROJECT_ID" 2>&1 | tail -2
-  fi
-elif [[ "$ADC_QUOTA" != "$PROJECT_ID" ]]; then
-  printf '\n%sADC quota project is %s, but you are deploying to %s.%s\n\n' \
-    "$YELLOW" "$ADC_QUOTA" "$PROJECT_ID" "$RESET"
-  printf 'Terraform bills API quota to the first and manages the second. Left as\n'
-  printf 'is, apply fails with a 403 naming %s — a project\n' "$ADC_QUOTA"
-  printf 'you are not deploying to.\n\n'
-  if confirm "Point ADC at $PROJECT_ID?"; then
-    gcloud auth application-default set-quota-project "$PROJECT_ID" 2>&1 | tail -2
-    ADC_QUOTA="$PROJECT_ID"
-  else
-    note "Continuing. If apply 403s naming $ADC_QUOTA, this is why."
-  fi
+# The first call any apply makes. 200 means the run can start; 403 means it
+# cannot, and the body names the project responsible. Echoes the HTTP status,
+# leaves the response in $PROBE_BODY.
+PROBE_BODY=""
+probe_crm() {
+  local token args=()
+  token="$(gcloud auth application-default print-access-token 2>/dev/null)" || return 1
+  [[ -n "$token" ]] || return 1
+  args=(-H "Authorization: Bearer $token")
+  # Send the header only when we resolved something, matching an SDK that omits
+  # it when no quota project is configured.
+  [[ -n "$QUOTA_PROJECT" ]] && args+=(-H "x-goog-user-project: $QUOTA_PROJECT")
+  curl -sS --max-time 20 -o "$PROBE_BODY" -w '%{http_code}' "${args[@]}" \
+    "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}" 2>/dev/null
+}
+
+# The project a 403 blames, which is not always the one we resolved.
+probe_blamed_project() {
+  sed -n 's/.*"containerInfo"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PROBE_BODY" | head -1
+}
+
+# 403 covers more than one thing. A quota problem carries SERVICE_DISABLED and
+# names a container; a project you cannot see is a bare PERMISSION_DENIED. The
+# status code alone would have us diagnose the second as the first.
+probe_error_reason() {
+  sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PROBE_BODY" | head -1
+}
+
+quota_origin() {
+  case "$QUOTA_SOURCE" in
+    env)  printf 'the GOOGLE_CLOUD_QUOTA_PROJECT environment variable' ;;
+    file) printf 'your application default credentials' ;;
+    *)    printf 'an unknown source' ;;
+  esac
+}
+
+resolve_quota_project
+
+if ! command -v curl >/dev/null 2>&1; then
+  note "curl not found — skipping the quota-project check."
 else
-  note "ADC quota project matches ($ADC_QUOTA)."
+  PROBE_BODY="$(mktemp)"
+  trap 'rm -f "$PROBE_BODY"' EXIT
+  PROBE_CODE="$(probe_crm || true)"
+
+  # This is the one failure worth stopping for: it is exactly what apply will
+  # hit, several minutes later and with less context.
+  if [[ "$PROBE_CODE" == "403" && "$(probe_error_reason)" == "SERVICE_DISABLED" ]]; then
+    BLAMED="$(probe_blamed_project)"
+    printf '\n%sCloud Resource Manager rejected a test call.%s\n\n' "$YELLOW" "$RESET"
+    printf 'API quota is billed to %s,\n' "${BLAMED:-an unnamed project}"
+    printf 'from %s.\n' "$(quota_origin)"
+    printf 'Cloud Resource Manager is not enabled there, so apply fails the same way.\n\n'
+
+    if [[ "$QUOTA_SOURCE" == "env" ]]; then
+      # set-quota-project writes a file this environment overrides. Offering it
+      # here is how an operator loses an afternoon to a fix that already worked.
+      printf '%sGOOGLE_CLOUD_QUOTA_PROJECT overrides your credentials file, so\n' "$DIM"
+      printf 'set-quota-project cannot help — it would write a value nothing reads.%s\n\n' "$RESET"
+      if confirm "Ignore it for this run?"; then
+        unset GOOGLE_CLOUD_QUOTA_PROJECT
+        resolve_quota_project
+        PROBE_CODE="$(probe_crm || true)"
+        if [[ "$PROBE_CODE" == "200" ]]; then
+          note "Quota now billed to ${QUOTA_PROJECT:-$PROJECT_ID}, and the call succeeds."
+        else
+          note "Still failing (HTTP ${PROBE_CODE:-no response}). Export the variable again if you need it: export GOOGLE_CLOUD_QUOTA_PROJECT=$BLAMED"
+        fi
+      else
+        note "Continuing. Apply will 403 naming ${BLAMED:-that project}."
+      fi
+    elif [[ "$BLAMED" == "$PROJECT_ID" ]]; then
+      note "The blamed project is the one you are deploying to — the bootstrap check below fixes this."
+    else
+      if confirm "Point credentials at $PROJECT_ID?"; then
+        gcloud auth application-default set-quota-project "$PROJECT_ID" 2>&1 | tail -2
+        resolve_quota_project
+        PROBE_CODE="$(probe_crm || true)"
+        [[ "$PROBE_CODE" == "200" ]] ||
+          note "Still failing (HTTP ${PROBE_CODE:-no response}). Enabling CRM on $BLAMED would also work."
+      else
+        note "Continuing. Apply will 403 naming ${BLAMED:-that project}."
+      fi
+    fi
+
+  elif [[ "$PROBE_CODE" == "200" ]]; then
+    if [[ -n "$QUOTA_PROJECT" && "$QUOTA_PROJECT" != "$PROJECT_ID" ]]; then
+      # Works, so not worth a warning — but worth saying out loud, since the
+      # bill lands somewhere other than the project being built.
+      note "Quota billed to $QUOTA_PROJECT (from $(quota_origin)); calls succeed."
+    else
+      note "Quota project checks out (${QUOTA_PROJECT:-$PROJECT_ID})."
+    fi
+
+  elif [[ -z "$PROBE_CODE" ]]; then
+    note "Could not reach Cloud Resource Manager — skipping the quota-project check."
+  else
+    # A bare PERMISSION_DENIED, 401, 429 and friends. Not ours to interpret, so
+    # hand back what the API said rather than guessing at a cause.
+    printf '\n%sCloud Resource Manager returned HTTP %s for %s.%s\n' \
+      "$YELLOW" "$PROBE_CODE" "$PROJECT_ID" "$RESET"
+    sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/  \1/p' "$PROBE_BODY" | head -1
+    if [[ "$PROBE_CODE" == "403" || "$PROBE_CODE" == "404" ]]; then
+      printf '\n%sUsually a mistyped project ID, or an account without access to it.%s\n' \
+        "$DIM" "$RESET"
+    fi
+    printf '\n'
+    confirm "Continue anyway?" || exit 1
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -526,46 +645,98 @@ printf '%sWrote %s%s %s(mode 600, gitignored)%s\n' "$GREEN" "${TFVARS/#$REPO_ROO
 head2 "Checking model availability"
 note "A wrong model ID deploys fine and then fails on every request, so check now."
 
-# `gcloud ai models list` lists the project's Model Registry — models you
-# uploaded. Gemini is a *publisher* model and never appears there, so that
-# listing reported every valid ID as missing. `model-garden models list` is the
-# surface that actually knows about publisher models.
+# Listing the catalog is not enough. `gcloud ai model-garden models list` reports
+# every Gemini ID the project can see, including ones the configured region
+# cannot actually serve — gemini-3.x is listed under us-central1 and returns 404
+# NOT_FOUND on every request there. A membership test passes and the deploy then
+# fails on all traffic.
+#
+# So make the call. One generateContent against the exact location the proxy
+# will use answers the only question that matters, and its 404 distinguishes
+# "wrong ID" from "right ID, wrong region" — which a listing never can.
+
+vertex_host() {
+  [[ "$1" == "global" ]] && printf 'aiplatform.googleapis.com' ||
+    printf '%s-aiplatform.googleapis.com' "$1"
+}
+
+# probe_model <location> <model> -> echoes the HTTP status
+probe_model() {
+  local loc="$1" m="$2" token
+  token="$(gcloud auth application-default print-access-token 2>/dev/null)" || return 1
+  [[ -n "$token" ]] || return 1
+  curl -sS --max-time 25 -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer $token" \
+    -H "Content-Type: application/json" \
+    -H "x-goog-user-project: $PROJECT_ID" \
+    "https://$(vertex_host "$loc")/v1/projects/${PROJECT_ID}/locations/${loc}/publishers/google/models/${m}:generateContent" \
+    -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":1}}' \
+    2>/dev/null
+}
+
 MODELS_OK=true
-if AVAILABLE="$(gcloud ai model-garden models list \
-  --model-filter=gemini --limit=200 --project="$PROJECT_ID" 2>/dev/null)"; then
+GLOBAL_WORKS=false
+if ! command -v curl >/dev/null 2>&1; then
+  note "  Skipped — curl not found."
+else
   for m in "$MODEL_CHAT" "$MODEL_FAST"; do
-    if grep -qi -- "$m" <<<"$AVAILABLE"; then
-      printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$m"
-    else
-      printf '  %s✗%s %s — not found in Model Garden\n' "$RED" "$RESET" "$m"
-      MODELS_OK=false
-    fi
+    CODE="$(probe_model "$VERTEX_LOCATION" "$m" || true)"
+    case "$CODE" in
+      200)
+        printf '  %s✓%s %s — serves from %s\n' "$GREEN" "$RESET" "$m" "$VERTEX_LOCATION"
+        ;;
+      404)
+        printf '  %s✗%s %s — not served from %s\n' "$RED" "$RESET" "$m" "$VERTEX_LOCATION"
+        MODELS_OK=false
+        # Distinguishes the two causes. Same ID, different endpoint.
+        if [[ "$VERTEX_LOCATION" != "global" ]] &&
+          [[ "$(probe_model global "$m" || true)" == "200" ]]; then
+          GLOBAL_WORKS=true
+          printf '      %sthe same ID does serve from global%s\n' "$DIM" "$RESET"
+        fi
+        ;;
+      401 | 403)
+        note "  Skipped — Vertex AI is not reachable yet (HTTP $CODE), which is expected"
+        note "  on a new project. Terraform enables it during apply."
+        MODELS_OK=true
+        break
+        ;;
+      "")
+        note "  Skipped — could not reach Vertex AI."
+        break
+        ;;
+      *)
+        printf '  %s?%s %s — HTTP %s\n' "$YELLOW" "$RESET" "$m" "$CODE"
+        MODELS_OK=false
+        ;;
+    esac
   done
-  if [[ "$MODELS_OK" != true ]]; then
+fi
+
+if [[ "$MODELS_OK" != true ]]; then
+  if [[ "$GLOBAL_WORKS" == true ]]; then
+    printf '\n%sThe model IDs are right; the region is not.%s Gemini 3.x is served only\n' \
+      "$YELLOW" "$RESET"
+    printf 'from the global endpoint. Cloud Run itself stays in %s either way.\n\n' "$REGION"
+    if confirm "Set vertex_location to global?"; then
+      TMP_TFVARS="$(mktemp)"
+      sed 's/^\([[:space:]]*vertex_location[[:space:]]*=[[:space:]]*\).*/\1"global"/' \
+        "$TFVARS" >"$TMP_TFVARS"
+      mv "$TMP_TFVARS" "$TFVARS"
+      chmod 600 "$TFVARS"
+      VERTEX_LOCATION="global"
+      note "vertex_location = \"global\""
+    else
+      note "Left as $VERTEX_LOCATION. Every request will 404 until this changes."
+    fi
+  else
     cat <<EOF
 
-${YELLOW}At least one model ID was not found.${RESET} A wrong ID applies cleanly and then
-fails every request with a 404, so it is worth correcting now — edit
-infra/terraform/terraform.tfvars before applying.
-
-If you believe the ID is right, it may not be offered in ${VERTEX_LOCATION}.
-Regional availability is uneven; vertex_location = "global" often works.
+${YELLOW}At least one model is not usable as configured.${RESET} This applies cleanly and
+then fails every request, so it is worth correcting now — edit models or
+vertex_location in ${TFVARS/#$REPO_ROOT\//} before applying.
 EOF
   fi
-else
-  note "  Skipped — the Vertex AI API is not enabled yet, which is expected on a"
-  note "  new project. Terraform enables it during apply."
-  cat <<EOF
-
-Verify both models after deploying:
-
-  ./scripts/vibe-admin.sh info        # confirms the proxy is up
-  curl -s "\$(terraform -chdir=infra/terraform output -raw openai_base_url)/models" \\
-    -H "Authorization: Bearer \$MASTER_KEY" | jq -r '.data[].id'
-
-A 404 on a model you believe is correct usually means the wrong
-vertex_location rather than the wrong ID.
-EOF
 fi
 
 fi
@@ -602,7 +773,9 @@ Most first-run failures are one of these:
     Google enables APIs asynchronously. Retrying usually just works.
 
   ${BOLD}A 403 naming a project you are not deploying to${RESET}
-    That is the ADC quota project. Fix with:
+    That is the quota project. Check the environment before the credentials
+    file — it wins, so set-quota-project would write a value nothing reads:
+      echo \$GOOGLE_CLOUD_QUOTA_PROJECT     # if set, unset it
       gcloud auth application-default set-quota-project $PROJECT_ID
 
   ${BOLD}A model ID that does not exist in your region${RESET}
