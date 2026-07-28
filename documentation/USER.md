@@ -131,17 +131,18 @@ your entire budget in minutes. Watch your spend the first few times you use one.
 
 ## Checking your budget
 
-Your key has a spending limit that resets periodically. To see where you stand:
+You have a spending limit that resets periodically. To see where you stand:
 
 ```bash
-curl -s https://YOUR-PROXY-URL/key/info \
-  -H "Authorization: Bearer sk-YOUR-KEY" | jq '.info | {spend, max_budget, budget_reset_at}'
+curl -s https://YOUR-PROXY-URL/user/info \
+  -H "Authorization: Bearer sk-YOUR-KEY" | jq '.user_info | {spend, max_budget, budget_duration, budget_reset_at}'
 ```
 
 ```json
 {
   "spend": 1.4732,
   "max_budget": 10,
+  "budget_duration": "30d",
   "budget_reset_at": "2026-08-15T00:00:00Z"
 }
 ```
@@ -149,7 +150,89 @@ curl -s https://YOUR-PROXY-URL/key/info \
 `spend` is USD used since the last reset. When it reaches `max_budget`, requests
 start failing until the reset date — or until your admin raises the limit.
 
+Use `/user/info`, not `/key/info`. Your budget is attached to *you*, not to the
+individual key, so `/key/info` reports `max_budget: null` — which reads as
+"unlimited" when it means "look somewhere else". If you rotate your key, your
+spend and limit follow you.
+
 No `jq`? Drop the `| jq ...` and read the raw JSON.
+
+### Make it a shortcut
+
+Continue's slash commands are prompt templates — they talk to the model, they
+don't run shell — so this can't live in `config.yaml`. Two options that work:
+
+A shell alias, in `~/.zshrc` or `~/.bashrc`:
+
+```bash
+alias budget='curl -s https://YOUR-PROXY-URL/user/info \
+  -H "Authorization: Bearer sk-YOUR-KEY" | jq ".user_info | {spend, max_budget, budget_reset_at}"'
+```
+
+Or a VS Code task, in `.vscode/tasks.json`, which you can bind to a key and run
+from the command palette without leaving the editor:
+
+```json
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Check AI budget",
+      "type": "shell",
+      "command": "curl -s https://YOUR-PROXY-URL/user/info -H \"Authorization: Bearer $VIBE_KEY\" | jq '.user_info | {spend, max_budget, budget_reset_at}'",
+      "presentation": { "reveal": "always", "panel": "dedicated" },
+      "problemMatcher": []
+    }
+  ]
+}
+```
+
+Put the key in an environment variable rather than the task file if the repo is
+shared — `.vscode/tasks.json` is usually committed.
+
+---
+
+## Keeping your costs down
+
+The numbers below come from a real session on this proxy, not a guess.
+
+**Start a new chat when you change task.** This is by far the biggest lever.
+Every turn resends the whole conversation, so a long thread costs *quadratically*
+more, not linearly. A measured 47-turn session grew from 1,764 tokens on the
+first request to 18,161 on the last, and the last ten turns cost more than the
+first thirty combined.
+
+Splitting that same work into shorter threads:
+
+| Threads | Turns each | Tokens | Saving |
+| --- | --- | --- | --- |
+| 1 | 47 | 468,000 | — |
+| 2 | ~23 | 271,000 | 42% |
+| 4 | ~11 | 173,000 | 63% |
+
+The dollar saving is smaller than the token saving, because a long thread's
+stable prefix gets cached at a tenth of the normal rate and a fresh thread starts
+cold. It is still the best lever you have.
+
+**Keep autocomplete on the cheap model.** It fires on almost every pause in
+typing, so it is usually the majority of the bill by volume. The `roles:` block
+in your config is what decides this. If you only want chat, remove the
+autocomplete model entirely and set `"continue.enableTabAutocomplete": false`.
+
+**Be deliberate with `@codebase` and `@folder`.** They pull large snippet sets
+into the prefix, and — because context accumulates — inflate *every later turn in
+that thread*, not just the one you asked on. `@file` with the file you mean is
+much cheaper.
+
+**Close editor tabs you aren't using.** Open files are a default context source.
+
+**Ask your admin which model you should be on.** Rates differ by roughly 5× for
+input between the flagship and the lite models. For routine work the cheaper one
+is often indistinguishable, and that single choice outweighs everything else on
+this list.
+
+None of this matters for one afternoon — that measured session cost $0.43. It
+matters because the same habits, across a team, are where a budget actually goes.
 
 ---
 
@@ -172,7 +255,7 @@ curl -s https://YOUR-PROXY-URL/v1/models \
 ```
 
 **`Budget exceeded` / `429`** — you've hit either your spending cap or your
-rate limit. Check with the `/key/info` call above. If it's spend, wait for the
+rate limit. Check with the `/user/info` call above. If it's spend, wait for the
 reset or ask for more; if it's rate, you're sending requests faster than the
 per-minute allowance, which usually means an agent loop is running hot.
 

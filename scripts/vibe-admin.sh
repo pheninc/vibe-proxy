@@ -302,6 +302,11 @@ cmd_user_add() {
 
   [[ -n "$key" ]] || { printf '%s\n' "$response"; die "The proxy did not return a key. Response above."; }
 
+  # api() resolves the connection, but it runs inside $( ), so PROXY_URL is set
+  # in a subshell and never reaches here. Without this the apiBase below prints
+  # as a bare "/v1" — the one line the developer is meant to copy into their IDE.
+  resolve_connection
+
   printf '\n%sDeveloper created:%s %s\n\n' "$BOLD" "$RESET" "$email"
   printf '  %sAPI key%s   %s%s%s\n' "$BOLD" "$RESET" "$GREEN" "$key" "$RESET"
   printf '  apiBase   %s/v1\n' "$PROXY_URL"
@@ -316,7 +321,10 @@ cmd_user_add() {
 cmd_user_list() {
   require_database
   local response
-  response="$(api GET "/user/list?page_size=200")" || exit 1
+  # LiteLLM caps page_size at 100 and rejects anything larger with a 422, so
+  # asking for more than the maximum returns no users at all rather than more of
+  # them. Teams past 100 developers will need real pagination here.
+  response="$(api GET "/user/list?page_size=100")" || exit 1
 
   # Response shape has shifted across LiteLLM versions; accept either a bare
   # array or a paginated object rather than breaking on a minor upgrade.
