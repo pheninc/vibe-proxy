@@ -177,11 +177,18 @@ resource "google_project_iam_custom_role" "vertex_inference" {
   description = "Minimum permissions to run inference against Vertex AI publisher models. Deliberately excludes training, tuning, dataset, and pipeline access."
 
   permissions = [
-    # Serves generateContent / streamGenerateContent against publisher models.
+    # Serves generateContent / streamGenerateContent against publisher models,
+    # and countTokens with it — the token counting several IDE clients do before
+    # a request, to size their context window.
+    #
+    # There is no second permission to add here. aiplatform.endpoints.computeTokens
+    # reads like the obvious one and does not exist; asking for it fails role
+    # creation outright with "Permission ... is not valid", 400. Confirm any
+    # addition against the live list before adding it:
+    #   gcloud iam list-testable-permissions \
+    #     "//cloudresourcemanager.googleapis.com/projects/PROJECT_ID" \
+    #     --filter="name:aiplatform.endpoints"
     "aiplatform.endpoints.predict",
-    # Used by token counting, which several IDE clients call before a request
-    # to size their context window.
-    "aiplatform.endpoints.computeTokens",
   ]
 }
 
@@ -921,7 +928,18 @@ resource "google_cloud_run_v2_service" "proxy" {
   depends_on = [
     google_project_service.required,
     google_secret_manager_secret_iam_member.proxy_access,
+
+    # Every secret this service reads is pinned to version "latest", which does
+    # not resolve until a version actually exists. Referencing the secret gives
+    # Terraform an edge to the container but not to its contents, so each
+    # version has to be named here. Miss one and the graph is free to create the
+    # service first, which fails with "versions/latest was not found" — and it
+    # fails by timing, so it can pass on a slow run and fail on a fast one.
     google_secret_manager_secret_version.config,
+    google_secret_manager_secret_version.master_key,
+    google_secret_manager_secret_version.salt_key,
+    google_secret_manager_secret_version.admin_ui_password,
+    google_secret_manager_secret_version.database_url,
   ]
 
   lifecycle {
