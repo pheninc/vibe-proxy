@@ -55,6 +55,20 @@ EOF
 command -v terraform >/dev/null 2>&1 || die "terraform is required. https://developer.hashicorp.com/terraform/install"
 command -v gcloud    >/dev/null 2>&1 || die "gcloud is required. https://cloud.google.com/sdk/docs/install"
 
+# curl and jq are checked here even though this script barely needs them, because
+# the alternative is discovering they are missing at the worst possible moment.
+#
+#   curl — the quota-project preflight and the model probe both call it. Without
+#          it they do not fail, they *skip*, so the two checks most likely to
+#          catch a doomed deploy quietly do not run.
+#   jq   — this script never calls it. scripts/vibe-admin.sh calls it constantly
+#          and dies without it. Left unchecked, the missing package surfaces
+#          after a successful apply, at the first attempt to add a developer.
+#
+# Both are listed as requirements in README.md and documentation/GCP-SETUP.md.
+command -v curl      >/dev/null 2>&1 || die "curl is required. Install it with your package manager."
+command -v jq        >/dev/null 2>&1 || die "jq is required by scripts/vibe-admin.sh. Install it with: brew install jq  /  apt install jq"
+
 # The module uses resource preconditions, which need >= 1.5. An older binary
 # fails deep in a plan with a parse error rather than saying so up front.
 TF_VERSION="$(terraform version -json 2>/dev/null |
