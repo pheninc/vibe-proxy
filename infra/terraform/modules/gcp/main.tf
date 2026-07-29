@@ -264,6 +264,18 @@ resource "google_sql_database_instance" "litellm" {
   deletion_protection = var.cloudsql_deletion_protection
 
   settings {
+    # Must be stated. Left unset, the API now picks ENTERPRISE_PLUS, which
+    # rejects every shared-core tier — the default cloudsql_tier of
+    # db-f1-micro fails the create outright:
+    #
+    #   Error 400: Invalid request: Invalid Tier (db-f1-micro) for
+    #   (ENTERPRISE_PLUS) Edition. Use a predefined Tier like
+    #   db-perf-optimized-N-* instead.
+    #
+    # ENTERPRISE is also the edition this project's cost estimates assume.
+    # ENTERPRISE_PLUS starts at db-perf-optimized-N-2 (2 vCPU / 16 GB), which
+    # is an order of magnitude above the ~$10-15/month documented for this mode.
+    edition           = "ENTERPRISE"
     tier              = var.cloudsql_tier
     availability_type = "ZONAL"
     disk_size         = 10
@@ -271,13 +283,29 @@ resource "google_sql_database_instance" "litellm" {
     disk_autoresize   = true
 
     ip_configuration {
-      # No public IP. Cloud Run reaches the instance over the Cloud SQL unix
-      # socket via the attached connector, so nothing is exposed to the
-      # internet and no authorized-network allowlist is needed.
-      ipv4_enabled = false
-      # Private IP requires a VPC peering setup that costs money and complicates
-      # first-run considerably. The socket connector works without either.
+      # Cloud SQL refuses to create an instance with no connectivity at all:
+      #
+      #   Error 400: Invalid request: At least one of Public IP or Private IP
+      #   or PSC connectivity must be enabled.
+      #
+      # This block previously set ipv4_enabled = false with private_network =
+      # null, on the assumption that the unix-socket connector made an IP
+      # unnecessary. It does not — the connector still dials the instance's IP,
+      # it just does so with IAM authentication and TLS rather than exposing a
+      # raw Postgres port. So an address has to exist.
+      ipv4_enabled = true
+
+      # What actually keeps this closed is the empty authorized-networks list
+      # below, not the absence of an address. With no authorized network, the
+      # instance accepts no direct connections from anywhere; the only way in
+      # is the Cloud SQL connector, which authenticates as the service account
+      # and is granted by roles/cloudsql.client. Adding an entry here would be
+      # the thing that opens it up.
+      #
+      # Private IP remains deliberately unused: it needs VPC peering, which
+      # costs money and complicates first-run considerably.
       private_network = null
+      ssl_mode        = "ENCRYPTED_ONLY"
     }
 
     backup_configuration {
