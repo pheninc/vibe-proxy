@@ -991,9 +991,19 @@ resource "google_billing_budget" "proxy" {
   budget_filter {
     projects = ["projects/${data.google_project.current[0].number}"]
 
-    # Scope the alert to AI Platform spend so it tracks the proxy rather than
+    # Scope the alert to Vertex AI spend so it tracks the proxy rather than
     # unrelated activity in a shared project.
-    services = ["services/C1F0-5E42-9F0B"] # Vertex AI / AI Platform
+    #
+    # This previously read C1F0-5E42-9F0B, which is not a Google Cloud service
+    # ID at all — a pull of all 1,777 services from the Cloud Billing Catalog
+    # API returned no entry with that ID, and none beginning with C1F0. A filter
+    # naming a nonexistent service cannot match spend, so the budget would have
+    # tracked $0 forever and never alerted. Verified 2026-07-29 against
+    # https://cloudbilling.googleapis.com/v1/services — "Vertex AI" is
+    # C7E2-9256-1C43. Note the catalog also lists "Vertex AI Search"
+    # (74B1-77CF-C302) and "Vertex AI Vision" (E5FE-878F-FECE); neither is what
+    # this proxy spends on.
+    services = ["services/C7E2-9256-1C43"] # Vertex AI
   }
 
   amount {
