@@ -193,6 +193,12 @@ esac
 QUOTA_PROJECT=""
 QUOTA_SOURCE=""
 
+# Whether the checks below left the deployment in a state that can actually
+# apply. Carried all the way to the deploy prompt: a warning printed here scrolls
+# off screen behind the remaining checks, and the operator then answers "deploy?"
+# with no sign that this run is already known to fail.
+QUOTA_OK=true
+
 # Mirrors the provider's precedence: environment first, ADC file second. This
 # ordering is not a preference — it is a copy of what the SDK does, because the
 # point is to predict it.
@@ -265,6 +271,8 @@ else
     printf 'from %s.\n' "$(quota_origin)"
     printf 'Cloud Resource Manager is not enabled there, so apply fails the same way.\n\n'
 
+    QUOTA_OK=false
+
     if [[ "$QUOTA_SOURCE" == "env" ]]; then
       # set-quota-project writes a file this environment overrides. Offering it
       # here is how an operator loses an afternoon to a fix that already worked.
@@ -276,6 +284,7 @@ else
         PROBE_CODE="$(probe_crm || true)"
         if [[ "$PROBE_CODE" == "200" ]]; then
           note "Quota now billed to ${QUOTA_PROJECT:-$PROJECT_ID}, and the call succeeds."
+          QUOTA_OK=true
         else
           note "Still failing (HTTP ${PROBE_CODE:-no response}). Export the variable again if you need it: export GOOGLE_CLOUD_QUOTA_PROJECT=$BLAMED"
         fi
@@ -284,13 +293,17 @@ else
       fi
     elif [[ "$BLAMED" == "$PROJECT_ID" ]]; then
       note "The blamed project is the one you are deploying to — the bootstrap check below fixes this."
+      QUOTA_OK=true
     else
       if confirm "Point credentials at $PROJECT_ID?"; then
         gcloud auth application-default set-quota-project "$PROJECT_ID" 2>&1 | tail -2
         resolve_quota_project
         PROBE_CODE="$(probe_crm || true)"
-        [[ "$PROBE_CODE" == "200" ]] ||
+        if [[ "$PROBE_CODE" == "200" ]]; then
+          QUOTA_OK=true
+        else
           note "Still failing (HTTP ${PROBE_CODE:-no response}). Enabling CRM on $BLAMED would also work."
+        fi
       else
         note "Continuing. Apply will 403 naming ${BLAMED:-that project}."
       fi
@@ -356,10 +369,20 @@ else
   note "Could not list enabled APIs — continuing."
 fi
 
+# Pulls the vertex_model values out of an existing tfvars, in order. Resuming
+# has to check the models too — a wrong location is exactly the failure someone
+# is resuming from — and on that path they were never asked for them.
+tfvar_model_at() {
+  sed -n 's/.*vertex_model[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$TFVARS" |
+    sed -n "$1p"
+}
+
 if [[ "$RESUME" == true ]]; then
   REGION="$(tfvar gcp_region || true)"
   VERTEX_LOCATION="$(tfvar vertex_location || true)"
   [[ -n "$REGION" ]] || die "Could not read gcp_region from ${TFVARS/#$REPO_ROOT\//}. Re-run and choose option 2 to reconfigure."
+  MODEL_CHAT="$(tfvar_model_at 1)"
+  MODEL_FAST="$(tfvar_model_at 2)"
   note "Region: $REGION   Vertex: ${VERTEX_LOCATION:-$REGION}"
 else
   REGION="$(ask "Cloud Run region" "us-central1")"
@@ -641,6 +664,8 @@ head2 "Writing configuration"
 chmod 600 "$TFVARS"
 printf '%sWrote %s%s %s(mode 600, gitignored)%s\n' "$GREEN" "${TFVARS/#$REPO_ROOT\//}" "$RESET" "$DIM" "$RESET"
 
+fi # end of the "configure from scratch" questions
+
 # ---------------------------------------------------------------------------
 head2 "Checking model availability"
 note "A wrong model ID deploys fine and then fails on every request, so check now."
@@ -680,6 +705,8 @@ if ! command -v curl >/dev/null 2>&1; then
   note "  Skipped — curl not found."
 else
   for m in "$MODEL_CHAT" "$MODEL_FAST"; do
+    # A tfvars with a single model leaves the second empty on the resume path.
+    [[ -n "$m" ]] || continue
     CODE="$(probe_model "$VERTEX_LOCATION" "$m" || true)"
     case "$CODE" in
       200)
@@ -726,6 +753,9 @@ if [[ "$MODELS_OK" != true ]]; then
       chmod 600 "$TFVARS"
       VERTEX_LOCATION="global"
       note "vertex_location = \"global\""
+      # Every failing model was probed at global and answered, which is what
+      # GLOBAL_WORKS records — so the configuration is now good.
+      MODELS_OK=true
     else
       note "Left as $VERTEX_LOCATION. Every request will 404 until this changes."
     fi
@@ -739,10 +769,21 @@ EOF
   fi
 fi
 
-fi
-
 # ---------------------------------------------------------------------------
 head2 "Deploy"
+
+# Repeat any failed check here. The warnings above are separated from this
+# prompt by every remaining check, so on a normal terminal they have scrolled
+# out of view by the time the question is asked — which is how an operator ends
+# up answering "deploy?" for a run that is already known to fail.
+if [[ "$QUOTA_OK" != true || "$MODELS_OK" != true ]]; then
+  printf '%sThis deployment is expected to fail:%s\n\n' "$YELLOW" "$RESET"
+  [[ "$QUOTA_OK" == true ]] ||
+    printf '  %s✗%s API quota is billed to a project without Cloud Resource Manager.\n     Apply will 403 naming a project you are not deploying to.\n' "$RED" "$RESET"
+  [[ "$MODELS_OK" == true ]] ||
+    printf '  %s✗%s At least one model does not serve from %s.\n     Apply will succeed and every request will 404.\n' "$RED" "$RESET" "$VERTEX_LOCATION"
+  printf '\n'
+fi
 
 cat <<EOF
 Next:
