@@ -536,15 +536,48 @@ Requires store_prompts_in_spend_logs = true."
   local end
   end="$(date -u -d '+1 day' +%Y-%m-%d 2>/dev/null || date -u -v+1d +%Y-%m-%d)"
 
+  # Only the *undated* /spend/logs returns individual rows carrying prompt text.
+  # Measured against a live proxy on 2026-07-29:
+  #
+  #   /spend/logs                        63 individual rows, prompts present in
+  #                                      proxy_server_request.messages
+  #   /spend/logs?start_date=&end_date=   2 rows — a daily spend aggregate keyed
+  #                                      by user and model, with no messages
+  #                                      field at all
+  #   /spend/logs/v2                     55 individual rows, dated and paginated,
+  #                                      but the messages and proxy_server_request
+  #                                      keys are absent entirely
+  #
+  # So passing dates to this endpoint does not narrow the search, it changes the
+  # response into a shape that can never match anything. Fetch unfiltered and
+  # apply the date window below instead.
+  #
+  # The cost is that this scales with total request volume rather than with the
+  # --days window, and the endpoint does not paginate. See #10.
   local response
-  response="$(api GET "/spend/logs?start_date=${start}&end_date=${end}")" || exit 1
+  response="$(api GET "/spend/logs")" || exit 1
 
   local matches
-  matches="$(jq -r --arg re "$pattern" '
+  matches="$(jq -r --arg re "$pattern" --arg start "$start" --arg end "$end" '
     (if type == "array" then . else (.data // []) end)
     | map(
         . as $l
-        | ((($l.messages // $l.proxy_server_request.messages // []) | tostring)) as $text
+        # ISO-8601 timestamps compare correctly as strings, so a lexicographic
+        # window is enough here. $end is already tomorrow, hence the exclusive
+        # upper bound.
+        | ($l.startTime // $l.created_at // "") as $ts
+        | select($ts >= $start and $ts < $end)
+        # `//` is the wrong operator for this. It falls through only on null and
+        # false, and LiteLLM returns `messages: {}` — an empty object, which is
+        # truthy. So the proxy_server_request fallback never fired and every
+        # pattern was tested against the literal string "{}". The command
+        # reported "no matches" for everything, including patterns that were
+        # certainly present. Pick the first candidate that is a non-empty array
+        # instead, which still accepts both shapes this parser was written for.
+        | ([$l.messages, $l.proxy_server_request.messages]
+           | map(select(type == "array" and length > 0))
+           | first) as $m
+        | (($m // []) | tostring) as $text
         | select($text | test($re; "i"))
         | {
             when: ($l.startTime // $l.created_at // "-"),
