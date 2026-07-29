@@ -99,7 +99,14 @@ locals {
     ],
     local.use_cloudsql ? ["sqladmin.googleapis.com"] : [],
     local.use_selfhosted ? ["compute.googleapis.com"] : [],
-    var.billing_account_id != "" ? ["billingbudgets.googleapis.com"] : [],
+    # cloudbilling is needed alongside billingbudgets: the budget reads its
+    # currency from the billing account, and that lookup goes through the Cloud
+    # Billing API. Without it the apply fails on a 403 naming cloudbilling
+    # rather than anything to do with budgets.
+    var.billing_account_id != "" ? [
+      "billingbudgets.googleapis.com",
+      "cloudbilling.googleapis.com",
+    ] : [],
   )
 }
 
@@ -1008,7 +1015,17 @@ resource "google_billing_budget" "proxy" {
 
   amount {
     specified_amount {
-      currency_code = "USD"
+      # Must match the billing account's own currency. A mismatch is rejected
+      # with a bare `400 Request contains an invalid argument` that names no
+      # field and lists no details, so it is close to undiagnosable from the
+      # error alone — verified 2026-07-29 against an INR-denominated account,
+      # where every USD payload failed and an otherwise identical one with no
+      # currency succeeded.
+      #
+      # Read it from the account rather than taking it as input: an operator
+      # cannot supply the wrong value, and USD is not a safe default. Google
+      # bills in the currency chosen when the account was created.
+      currency_code = data.google_billing_account.budget[0].currency_code
       units         = tostring(var.monthly_budget_usd)
     }
   }
@@ -1043,4 +1060,18 @@ data "google_project" "current" {
   count = var.billing_account_id != "" ? 1 : 0
 
   project_id = var.project_id
+}
+
+# Supplies the budget's currency. Gated the same way, for the same reason.
+#
+# depends_on is load-bearing, not decorative: without it Terraform resolves this
+# during plan, before cloudbilling.googleapis.com has been enabled, and a first
+# deploy fails on a 403 for an API the same apply is in the middle of turning
+# on. Declaring the dependency defers the read to apply time.
+data "google_billing_account" "budget" {
+  count = var.billing_account_id != "" ? 1 : 0
+
+  billing_account = var.billing_account_id
+
+  depends_on = [google_project_service.required]
 }
