@@ -142,9 +142,15 @@ curl -s "$(terraform -chdir=infra/terraform output -raw proxy_url)/v1/models" \
   -H "Authorization: Bearer $(./scripts/vibe-admin.sh info | awk '/Master key/{print $3}')" | jq
 ```
 
-Or just send a real request through a test key. If it 404s, correct `models` in
-`terraform.tfvars`, re-apply, and try `vertex_location = "global"` — regional
-model availability is uneven and is the usual culprit.
+Or just send a real request through a test key. `/v1/models` only reports what
+the proxy is configured to offer — it does not prove Vertex will serve it, so a
+real request is the check that counts.
+
+If it 404s, the usual cause is `vertex_location`, not the model ID. The Gemini
+3.x models are served only from `global` and return 404 in every named region,
+`us-central1` included, while Model Garden still lists them there. `global` is
+the default for exactly this reason; if you changed it, change it back before
+suspecting the IDs.
 
 ---
 
@@ -351,8 +357,21 @@ provider hasn't suspended it for inactivity:
 gcloud run services logs read vibe-proxy --region=us-central1 --limit=100
 ```
 
-**Every request 404s with a model error.** Wrong model ID or wrong region. Verify
-against `/v1/models` and try `vertex_location = "global"`.
+**Every request 404s with a model error.** Almost always `vertex_location`, not
+the model ID. Gemini 3.x serves only from `global`; it is 404 in every named
+region even though Model Garden lists it there. Confirm which it is by calling
+Vertex directly — 200 means the model will serve, 404 means it will not,
+whatever any catalog says:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  -H "Content-Type: application/json" \
+  "https://aiplatform.googleapis.com/v1/projects/YOUR_PROJECT/locations/global/publishers/google/models/gemini-3.6-flash:generateContent" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}' \
+  -o /dev/null -w '%{http_code}\n'
+```
+
+Swap `global` for the location you configured to see the difference.
 
 **403 from Vertex.** The custom IAM role may not have propagated yet — it can
 take a minute or two after first apply. If it persists past five minutes, confirm

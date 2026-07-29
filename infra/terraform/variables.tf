@@ -47,8 +47,23 @@ variable "gcp_region" {
 
 variable "vertex_location" {
   type        = string
-  default     = "us-central1"
-  description = "Vertex AI region used for inference. Not every model is in every region — if you get a 404 on a valid model ID, this is usually why. \"global\" is accepted by Vertex for several Gemini models and often has the best availability."
+  default     = "global"
+  description = <<-EOT
+    Vertex AI location used for inference. This is independent of gcp_region,
+    which is where Cloud Run runs.
+
+    Defaults to "global" because that is where the Gemini 3.x models in `models`
+    are actually served. They are 404 NOT_FOUND in every named region, including
+    us-central1, while still being *listed* there by Model Garden — so a wrong
+    value here applies cleanly and then fails every request.
+
+    Verified 2026-07-28: gemini-3.6-flash, gemini-3.5-flash and
+    gemini-3.5-flash-lite are 404 in us-central1 and 200 in global.
+    gemini-2.5-flash serves from both.
+
+    Set a named region only if data residency requires it, and then check that
+    every model in `models` answers there — by calling it, not by listing it.
+  EOT
 }
 
 # ---------------------------------------------------------------------------

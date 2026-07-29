@@ -16,18 +16,33 @@ cloud_provider = "gcp"
 gcp_project_id = "my-project-id"
 gcp_region     = "us-central1"
 
-# Vertex inference region. Not every model is available in every region; if a
-# valid model ID returns 404, try "global" or us-central1.
-vertex_location = "us-central1"
+# Vertex inference location. Independent of gcp_region above, which is where
+# Cloud Run runs.
+#
+# Leave this as "global" unless data residency requires otherwise. The Gemini
+# 3.x models below are served ONLY from the global endpoint — they return 404
+# NOT_FOUND in every named region, us-central1 included. Change it and every
+# request fails, while the apply itself succeeds.
+vertex_location = "global"
 
 # --- Models --------------------------------------------------------------
 #
-# VERIFY THESE IDs before your first apply. Google's model catalog changes
-# frequently and a stale ID fails at request time, not at apply time.
-#   gcloud ai model-garden models list --model-filter=gemini
+# VERIFY THESE IDs before your first apply. Google's catalog changes often, and
+# a model that is wrong here fails at request time, not at apply time.
 #
-# (model-garden, not `gcloud ai models list` — that one lists models you
-# uploaded yourself and never includes Gemini.)
+# Verify by CALLING the model, not by listing it. Listings are not evidence:
+# `gcloud ai model-garden models list` reports gemini-3.x under us-central1,
+# where every request to it returns 404. A membership test passes and the
+# deploy then fails on all traffic.
+#
+#   curl -s -X POST -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+#     -H "Content-Type: application/json" \
+#     "https://aiplatform.googleapis.com/v1/projects/YOUR_PROJECT/locations/global/publishers/google/models/gemini-3.6-flash:generateContent" \
+#     -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}' \
+#     -o /dev/null -w '%{http_code}\n'
+#
+# 200 means it will serve. 404 means it will not, whatever the catalog says.
+# ./setup.sh runs this check for you and offers to fix the location.
 #
 # `alias` is what developers type in their IDE. Keep a cheap flash-lite model
 # in the list: autocomplete fires constantly and will dominate your bill.
