@@ -286,9 +286,29 @@ proxy down.
 ./scripts/vibe-admin.sh usage prune --days 14
 ```
 
-Put this on a schedule. `usage prune` needs direct Postgres access; with
-`database_mode = "cloudsql"` the instance has no public IP, so run a Cloud SQL
-Auth Proxy first and point `VIBE_PROXY_DATABASE_URL` at localhost.
+Put this on a schedule — nothing does it for you yet.
+
+`usage prune` does not connect to the database from your machine. It executes a
+Cloud Run job that runs the deletion from inside your project, over the same
+connection the proxy itself uses. That matters because with
+`database_mode = "selfhosted"` there is no route to the database from outside the
+VPC at all: the VM has no external address, its network carries no SSH ingress,
+and only the Cloud Run subnet is permitted to reach port 5432. Running the
+deletion inside the VPC is the only path that exists, and it means you do not
+need `psql` installed.
+
+Consequences worth knowing:
+
+- **You need `gcloud`, not `psql`.** The command runs `gcloud run jobs execute`
+  and waits for the result.
+- **The row count is in the job's logs**, not in the command's output. The
+  command prints the exact `gcloud logging read` line to see it.
+- **`--days` overrides the window for one run only**, via an environment
+  override on that execution. The persistent default is
+  `spend_log_retention_days` in your tfvars.
+- **A deployment created before this existed has no job.** Re-run
+  `terraform -chdir=infra/terraform apply` to create it; the command says so if
+  it cannot find it.
 
 ---
 

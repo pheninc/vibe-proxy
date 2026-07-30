@@ -92,6 +92,7 @@ module "gcp" {
 
   proxy_max_budget_usd        = var.proxy_max_budget_usd
   store_prompts_in_spend_logs = var.store_prompts_in_spend_logs
+  spend_log_retention_days    = var.spend_log_retention_days
 
   enable_scope_guardrail = var.enable_scope_guardrail
   scope_denylist_terms   = var.scope_denylist_terms

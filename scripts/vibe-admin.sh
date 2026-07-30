@@ -604,34 +604,45 @@ cmd_usage_prune() {
   days="$(default_of spend_log_retention_days 30)"
   [[ $# -gt 0 && "$1" == "--days" ]] && days="${2:?--days needs a value}"
 
-  require psql "Install the Postgres client: brew install libpq  /  apt install postgresql-client"
+  # LiteLLM exposes no deletion API for spend logs, so the DELETE has to run
+  # against Postgres directly — but not from here. In selfhosted mode the
+  # database has no route from outside the VPC at all: no external address, no
+  # SSH ingress on its network, and only the Cloud Run subnet permitted to 5432.
+  # So the statement runs as a Cloud Run job inside the VPC, over the same
+  # connection the proxy itself uses. That also means no psql on this machine.
+  require gcloud "Install the Google Cloud SDK: https://cloud.google.com/sdk/docs/install"
 
-  # LiteLLM exposes no deletion API for spend logs, so pruning runs directly
-  # against Postgres. Prefer the connection string the proxy itself uses.
-  local db_url="${VIBE_PROXY_DATABASE_URL:-}"
-  if [[ -z "$db_url" ]]; then
-    db_url="$(read_secret "$(tf_output database_url_secret)" || true)"
-  fi
-  if [[ -z "$db_url" ]]; then
-    die "Could not obtain a database connection string.
+  local job region project
+  job="$(tf_output prune_job_name)"
+  region="$(tf_output gcp_region)"
+  project="$(tf_output gcp_project_id)"
+  [[ -n "$region" ]] || die "Could not read gcp_region from Terraform outputs."
+  [[ -n "$job" ]] || die "Could not find the prune job in Terraform outputs.
 
-Set it explicitly:
-  export VIBE_PROXY_DATABASE_URL='postgresql://...'
-
-With database_mode = \"cloudsql\" the instance has no public IP by design, so
-psql cannot reach it directly from your laptop. Start a Cloud SQL Auth Proxy
-first and point VIBE_PROXY_DATABASE_URL at localhost — see documentation/ADMIN.md."
-  fi
+It is created by the same apply that deploys the proxy. If this deployment
+predates it, run:
+  terraform -chdir=infra/terraform apply"
 
   printf 'Deleting spend logs older than %s days.\n' "$days"
   printf '%sThis destroys audit history permanently.%s\n\n' "$YELLOW" "$RESET"
   read -r -p "Continue? [y/N] " confirm
   [[ "$confirm" =~ ^[Yy]$ ]] || die "Aborted."
 
-  psql "$db_url" -v ON_ERROR_STOP=1 -c \
-    "DELETE FROM \"LiteLLM_SpendLogs\" WHERE \"startTime\" < NOW() - INTERVAL '${days} days';"
+  # The job's retention window comes from spend_log_retention_days at apply
+  # time. --days here overrides it for this run only, via an env override on the
+  # execution, so a one-off prune does not require a Terraform round-trip.
+  local args=(run jobs execute "$job" --region "$region" --wait)
+  [[ -n "$project" ]] && args+=(--project "$project")
+  args+=(--update-env-vars "RETENTION_DAYS=${days}")
+
+  printf '%sRunning %s in %s…%s\n' "$DIM" "$job" "$region" "$RESET"
+  gcloud "${args[@]}" 2>&1 | tail -5 || die "The prune job failed. Read its logs with:
+  gcloud run jobs executions list --job $job --region $region
+  gcloud logging read 'resource.type=cloud_run_job' --limit 50"
 
   ok "Pruned spend logs older than ${days} days."
+  info "${DIM}The job logs the row count it deleted. To read it:${RESET}"
+  info "${DIM}  gcloud logging read 'resource.type=cloud_run_job AND resource.labels.job_name=${job}' --limit 10 --format='value(textPayload)'${RESET}"
 }
 
 # ---------------------------------------------------------------------------

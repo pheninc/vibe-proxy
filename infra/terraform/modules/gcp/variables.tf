@@ -185,3 +185,8 @@ variable "selfhosted_subnet_cidr" {
   type        = string
   description = "CIDR for the VPC subnet carrying Cloud Run to Postgres. Direct VPC egress allocates an address per Cloud Run instance from this range, so it must comfortably exceed max_instances."
 }
+
+variable "spend_log_retention_days" {
+  type        = number
+  description = "How many days of spend logs the prune job keeps. Interpolated into its DELETE statement, so the type constraint is what keeps it from carrying SQL."
+}

@@ -57,3 +57,8 @@ output "selfhosted_internal_ip" {
   description = "Internal VPC address of the self-hosted Postgres VM. Not reachable from the internet — the instance has no external address."
   value       = local.use_selfhosted ? google_compute_instance.postgres[0].network_interface[0].network_ip : null
 }
+
+output "prune_job_name" {
+  description = "Cloud Run job that deletes spend logs past the retention window, or null when database_mode = \"none\"."
+  value       = local.has_database ? google_cloud_run_v2_job.prune[0].name : null
+}

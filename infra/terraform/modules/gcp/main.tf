@@ -988,6 +988,103 @@ resource "google_cloud_run_v2_service" "proxy" {
   }
 }
 
+# ---------------------------------------------------------------------------
+# Log pruning.
+#
+# Deletes spend logs past the retention window. This runs as a Cloud Run job
+# rather than as psql on an administrator's machine, because in selfhosted mode
+# there is no route from a laptop to the database: the VM has no external
+# address, its network carries no SSH ingress, and only the Cloud Run subnet is
+# permitted to 5432. Pruning is the documented mitigation for a database filling
+# up and taking the proxy down, so it cannot depend on a path that does not
+# exist.
+#
+# Running it here also removes psql as a dependency for administrators, and
+# reuses the exact database route the proxy itself already uses — the same VPC
+# egress for selfhosted, the same socket for Cloud SQL — so there is no second
+# connectivity path to keep working.
+#
+# The job is not scheduled. Invoke it with `vibe-admin.sh usage prune`, which
+# waits for the execution and reports what was deleted.
+# ---------------------------------------------------------------------------
+
+resource "google_cloud_run_v2_job" "prune" {
+  count = local.has_database ? 1 : 0
+
+  project  = var.project_id
+  name     = "${local.name}-prune"
+  location = var.region
+  labels   = local.labels
+
+  template {
+    template {
+      service_account = google_service_account.proxy.email
+      max_retries     = 1
+      timeout         = "900s"
+
+      containers {
+        # Chosen for having psql and nothing else. The job runs one statement
+        # and exits; it never serves traffic.
+        image   = "postgres:16-alpine"
+        command = ["/bin/sh", "-c"]
+
+        # RETENTION_DAYS is validated as a number by the variable, so it cannot
+        # carry SQL. The identifiers are quoted because Prisma created them
+        # camel-cased, and an unquoted "startTime" folds to lowercase and fails.
+        args = [
+          "set -e; echo \"pruning spend logs older than $RETENTION_DAYS days\"; psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -c \"DELETE FROM \\\"LiteLLM_SpendLogs\\\" WHERE \\\"startTime\\\" < NOW() - INTERVAL '$RETENTION_DAYS days'\""
+        ]
+
+        env {
+          name = "DATABASE_URL"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.database_url[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+
+        env {
+          name  = "RETENTION_DAYS"
+          value = tostring(var.spend_log_retention_days)
+        }
+
+        dynamic "volume_mounts" {
+          for_each = local.use_cloudsql ? [1] : []
+          content {
+            name       = "cloudsql"
+            mount_path = "/cloudsql"
+          }
+        }
+      }
+
+      dynamic "vpc_access" {
+        for_each = local.use_selfhosted ? [1] : []
+        content {
+          egress = "PRIVATE_RANGES_ONLY"
+          network_interfaces {
+            network    = google_compute_network.postgres[0].id
+            subnetwork = google_compute_subnetwork.postgres[0].id
+          }
+        }
+      }
+
+      dynamic "volumes" {
+        for_each = local.use_cloudsql ? [1] : []
+        content {
+          name = "cloudsql"
+          cloud_sql_instance {
+            instances = [google_sql_database_instance.litellm[0].connection_name]
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [google_project_service.required]
+}
+
 # ═══ 7. Billing alert ═══════════════════════════════════════════════════
 # ---------------------------------------------------------------------------
 # Optional GCP budget alert.
