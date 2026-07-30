@@ -190,3 +190,13 @@ variable "spend_log_retention_days" {
   type        = number
   description = "How many days of spend logs the prune job keeps. Interpolated into its DELETE statement, so the type constraint is what keeps it from carrying SQL."
 }
+
+variable "prune_schedule" {
+  type        = string
+  description = "Cron schedule for automatic log pruning. Empty provisions no scheduler."
+}
+
+variable "prune_schedule_timezone" {
+  type        = string
+  description = "IANA timezone the prune schedule is interpreted in."
+}

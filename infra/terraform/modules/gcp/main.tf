@@ -82,6 +82,9 @@ locals {
   always_free_regions = ["us-west1", "us-central1", "us-east1"]
 
   selfhosted_zone = var.selfhosted_zone != "" ? var.selfhosted_zone : "${var.region}-a"
+
+  # Pruning can only be scheduled if there is a database to prune.
+  schedule_prune = local.has_database && var.prune_schedule != ""
 }
 
 # ---------------------------------------------------------------------------
@@ -99,6 +102,7 @@ locals {
     ],
     local.use_cloudsql ? ["sqladmin.googleapis.com"] : [],
     local.use_selfhosted ? ["compute.googleapis.com"] : [],
+    local.schedule_prune ? ["cloudscheduler.googleapis.com"] : [],
     # cloudbilling is needed alongside billingbudgets: the budget reads its
     # currency from the billing account, and that lookup goes through the Cloud
     # Billing API. Without it the apply fails on a 403 naming cloudbilling
@@ -1083,6 +1087,91 @@ resource "google_cloud_run_v2_job" "prune" {
   }
 
   depends_on = [google_project_service.required]
+}
+
+# ---------------------------------------------------------------------------
+# Scheduled pruning.
+#
+# Without this, bounding retention depends on an administrator remembering to
+# run a command — which is a guarantee that it eventually does not happen. The
+# failure is not just an unbounded window over developers' source code: stored
+# prompts are whole files on every request, and a full database takes the proxy
+# down.
+#
+# Cloud Scheduler invokes the job above through the Cloud Run Admin API. The
+# manual `vibe-admin.sh usage prune` stays as the escape hatch and shares the
+# same job, so there is one deletion path rather than two that can disagree.
+#
+# LiteLLM has native retention (general_settings.maximum_spend_logs_retention_
+# period) which would replace all of this with one config line. It is not used
+# here for two reasons: its documentation states it requires an Enterprise
+# licence, which this project deliberately does not depend on; and tying
+# retention to a config key means an upstream change in a moving image tag can
+# silently stop enforcing it. A schedule owned by Terraform cannot drift that
+# way.
+#
+# Cost: Cloud Scheduler bills per job-day with the first 93 per month free
+# (SKU A5D6-43A2-28A7, verified 2026-07-30). One daily job is 31, so this is
+# free. The allowance is per billing account rather than per project, so an org
+# already running three schedulers pays roughly $0.10/month for this one.
+# ---------------------------------------------------------------------------
+
+resource "google_service_account" "scheduler" {
+  count = local.schedule_prune ? 1 : 0
+
+  project      = var.project_id
+  account_id   = "${local.name}-scheduler"
+  display_name = "vibe-proxy prune scheduler"
+  description  = "Invokes the log-pruning job on a schedule. Can run that one job and nothing else."
+
+  depends_on = [google_project_service.required]
+}
+
+# Scoped to the single job rather than granted at project level: this identity
+# exists to trigger one deletion and must not be able to invoke anything else.
+resource "google_cloud_run_v2_job_iam_member" "scheduler_invokes_prune" {
+  count = local.schedule_prune ? 1 : 0
+
+  project  = var.project_id
+  location = google_cloud_run_v2_job.prune[0].location
+  name     = google_cloud_run_v2_job.prune[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.scheduler[0].email}"
+}
+
+resource "google_cloud_scheduler_job" "prune" {
+  count = local.schedule_prune ? 1 : 0
+
+  project     = var.project_id
+  region      = var.region
+  name        = "${local.name}-prune"
+  description = "Deletes spend logs older than ${var.spend_log_retention_days} days."
+  schedule    = var.prune_schedule
+  time_zone   = var.prune_schedule_timezone
+
+  # A missed run is not worth retrying hard: the next scheduled run deletes the
+  # same rows plus a day's worth. Retrying aggressively against a database that
+  # is already struggling is the wrong instinct.
+  retry_config {
+    retry_count = 1
+  }
+
+  http_target {
+    http_method = "POST"
+    uri         = "https://${var.region}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${var.project_id}/jobs/${google_cloud_run_v2_job.prune[0].name}:run"
+
+    # OAuth rather than OIDC: the target is a googleapis.com endpoint, which
+    # authenticates with an access token. OIDC is for invoking a Cloud Run
+    # service's own URL and is rejected here.
+    oauth_token {
+      service_account_email = google_service_account.scheduler[0].email
+    }
+  }
+
+  depends_on = [
+    google_project_service.required,
+    google_cloud_run_v2_job_iam_member.scheduler_invokes_prune,
+  ]
 }
 
 # ═══ 7. Billing alert ═══════════════════════════════════════════════════

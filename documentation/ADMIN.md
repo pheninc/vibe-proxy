@@ -286,7 +286,21 @@ proxy down.
 ./scripts/vibe-admin.sh usage prune --days 14
 ```
 
-Put this on a schedule — nothing does it for you yet.
+**This runs automatically.** A Cloud Scheduler job invokes the pruning job at
+04:00 UTC daily, deleting anything older than `spend_log_retention_days`. You do
+not have to remember. Change it with:
+
+```hcl
+prune_schedule          = "0 4 * * *"   # cron; "" provisions no schedule
+prune_schedule_timezone = "Etc/UTC"     # IANA zone
+```
+
+`Etc/UTC` by default so the schedule does not shift twice a year under daylight
+saving.
+
+The manual command below stays available as an escape hatch — for pruning
+harder than the retention window before a migration, or for confirming the
+mechanism works without waiting for 04:00.
 
 `usage prune` does not connect to the database from your machine. It executes a
 Cloud Run job that runs the deletion from inside your project, over the same
@@ -309,6 +323,19 @@ Consequences worth knowing:
 - **A deployment created before this existed has no job.** Re-run
   `terraform -chdir=infra/terraform apply` to create it; the command says so if
   it cannot find it.
+- **`--days` affects only that one run.** It is an execution-scoped override, so
+  it cannot change what the nightly schedule deletes. Verified: a manual run with
+  `--days 3650` leaves the job's own retention at `spend_log_retention_days`, and
+  a scheduled run immediately afterwards still used 30.
+
+To confirm the schedule works without waiting for 04:00:
+
+```bash
+gcloud scheduler jobs run vibe-proxy-prune --location=YOUR-REGION
+gcloud run jobs executions list --job=vibe-proxy-prune --region=YOUR-REGION --limit=1
+```
+
+The execution's logs report the row count it deleted.
 
 ---
 
