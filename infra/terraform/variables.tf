@@ -424,3 +424,15 @@ variable "labels" {
   default     = {}
   description = "Extra labels applied to created resources, merged with the module's own."
 }
+
+variable "prune_schedule" {
+  type        = string
+  default     = "0 4 * * *"
+  description = "Cron schedule, in prune_schedule_timezone, for the job that deletes spend logs past spend_log_retention_days. Defaults to 04:00 daily. Set to \"\" to provision no schedule and prune only by hand with `vibe-admin.sh usage prune`."
+}
+
+variable "prune_schedule_timezone" {
+  type        = string
+  default     = "Etc/UTC"
+  description = "IANA timezone the prune schedule is interpreted in, e.g. \"Europe/London\". Etc/UTC by default so the schedule does not shift under daylight saving."
+}
