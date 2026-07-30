@@ -97,6 +97,31 @@ Three details worth getting right:
   type. Pointing it at the expensive model will burn through your budget in a
   fraction of the time and won't type-ahead noticeably better.
 
+### Don't set a small `max_tokens` on `gemini-3.6-flash`
+
+Most tools don't set one at all, and the default is fine. If yours does, or if
+you're calling the proxy from your own script, give it room — **at least 512**.
+
+`gemini-3.6-flash` is a *thinking* model. It reasons before it answers, and that
+reasoning is charged against the same output budget as the reply. Set the budget
+too low and it spends the whole allowance thinking, never reaches the answer, and
+returns **an empty response with no error** — HTTP 200 and nothing in it.
+
+Measured on this proxy, asking it to reply with a single word:
+
+| `max_tokens` | What you get |
+| --- | --- |
+| 16 | *(empty)* |
+| 32 | *(empty)* |
+| 64 | the answer |
+| 512 | the answer |
+
+The cutoff isn't a fixed number — a real prompt reasons for longer, so a value
+that worked once can still come back empty on a harder question. 512 is a safe
+floor; leaving it unset is safer still.
+
+`gemini-3.5-flash-lite` doesn't do this. It answers fine at any size.
+
 ---
 
 ## IntelliJ IDEA and other JetBrains IDEs
@@ -226,10 +251,22 @@ much cheaper.
 
 **Close editor tabs you aren't using.** Open files are a default context source.
 
+**Short answers from `gemini-3.6-flash` are not cheap.** It thinks before it
+answers, and you are billed for that thinking at the full output rate even
+though you never see it. Measured on this proxy: asking it to reply with the
+single word `OK` cost **159 output tokens** — one of them the answer, the rest
+reasoning. A reply that looks like two characters can cost as much as a
+paragraph, so "I only asked it something small" is not a reason to expect a small
+charge.
+
+`gemini-3.5-flash-lite` doesn't reason first, and its output rate is roughly 3×
+lower. For quick questions, lookups, and reformatting, it is dramatically cheaper
+for the same visible answer.
+
 **Ask your admin which model you should be on.** Rates differ by roughly 5× for
-input between the flagship and the lite models. For routine work the cheaper one
-is often indistinguishable, and that single choice outweighs everything else on
-this list.
+input between the flagship and the lite models — and more than that on output
+once the thinking above is counted. For routine work the cheaper one is often
+indistinguishable, and that single choice outweighs everything else on this list.
 
 None of this matters for one afternoon — that measured session cost $0.43. It
 matters because the same habits, across a team, are where a budget actually goes.
@@ -253,6 +290,14 @@ covers. To see what the proxy offers:
 curl -s https://YOUR-PROXY-URL/v1/models \
   -H "Authorization: Bearer sk-YOUR-KEY" | jq '.data[].id'
 ```
+
+**An empty reply, with no error** — the request succeeded and came back with
+nothing in it. Almost always `max_tokens` set too low on `gemini-3.6-flash`: it
+is a thinking model, and it spent the whole output budget reasoning without ever
+reaching the answer. Raise `max_tokens` to at least 512, remove it entirely, or
+send that request to `gemini-3.5-flash-lite`, which doesn't behave this way.
+There is no error to look for — the status is 200 and the content is simply
+absent.
 
 **`Budget exceeded` / `429`** — you've hit either your spending cap or your
 rate limit. Check with the `/user/info` call above. If it's spend, wait for the
