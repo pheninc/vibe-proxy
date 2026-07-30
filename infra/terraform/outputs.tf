@@ -88,3 +88,13 @@ output "selfhosted_postgres" {
     internal_ip = one(module.gcp[*].selfhosted_internal_ip)
   } : null
 }
+
+output "prune_job_name" {
+  description = "Cloud Run job that prunes spend logs. `vibe-admin.sh usage prune` executes this; it runs inside the VPC because in selfhosted mode there is no route to the database from outside it."
+  value       = one(module.gcp[*].prune_job_name)
+}
+
+output "gcp_region" {
+  description = "Region the proxy and its prune job run in. `vibe-admin.sh usage prune` needs it to address the Cloud Run job."
+  value       = var.gcp_region
+}
