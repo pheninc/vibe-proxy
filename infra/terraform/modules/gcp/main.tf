@@ -1020,6 +1020,18 @@ resource "google_cloud_run_v2_job" "prune" {
   location = var.region
   labels   = local.labels
 
+  # Defaults to true on this resource, which is wrong for a job that holds no
+  # state. Left unset, Terraform refuses to replace or destroy it: a first apply
+  # that fails partway leaves the job tainted, and every retry then dies on
+  #
+  #   Error: cannot destroy job without setting deletion_protection=false
+  #
+  # with no way forward. `terraform destroy` fails for the same reason. The
+  # Cloud Run service above sets false for exactly this reason; this resource
+  # should have followed it. Nothing is protected by guarding a stateless job —
+  # the data lives in Postgres, which has its own protection.
+  deletion_protection = false
+
   template {
     template {
       service_account = google_service_account.proxy.email
