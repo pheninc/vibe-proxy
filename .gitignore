@@ -34,6 +34,10 @@ service-account*.json
 .claude/settings.local.json
 .claude/scheduled_tasks.lock
 
+# The internal-name list read by scripts/check-internal-refs.sh. Committing it
+# would publish the sibling project names the check exists to keep out.
+.internal-names
+
 # Editor / OS
 .DS_Store
 .idea/
