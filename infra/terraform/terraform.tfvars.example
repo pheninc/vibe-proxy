@@ -59,8 +59,22 @@ vertex_location = "global"
 #
 # Two things measured rather than assumed, both in documentation/COSTS.md
 # Annexure A: several open models return 200 and no usable content, and LiteLLM
-# prices MaaS models from a bundled table that is wrong for some of them — so
-# reported spend can differ from the real Vertex charge.
+# prices MaaS models from a bundled table that is wrong for some of them.
+#
+# That last one needs an override. LiteLLM ships $1.00/$4.00 per 1M tokens for
+# qwen3-coder where Vertex actually charges $0.22/$1.80. It changes no bill —
+# Google meters independently — but budgets are enforced against LiteLLM's
+# figure, so a $10 cap would stop a developer at roughly $2.40 of real spend on
+# input-heavy coding traffic. The costs below are per single token, not per 1M:
+#
+#   {
+#     alias                 = "qwen3-coder"
+#     vertex_model          = "qwen/qwen3-coder-480b-a35b-instruct-maas"
+#     input_cost_per_token  = 0.00000022
+#     output_cost_per_token = 0.0000018
+#   },
+#
+# Leave them unset for Gemini, whose bundled prices are correct.
 
 models = [
   { alias = "gemini-3.6-flash", vertex_model = "gemini-3.6-flash" },
