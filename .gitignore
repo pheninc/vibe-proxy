@@ -9,6 +9,9 @@ crash.*.log
 # Variable files — contain your project IDs, DB URLs, and keys.
 *.tfvars
 *.tfvars.json
+# setup.sh timestamps its backups, which moves the extension and slips past the
+# *.tfvars rule above. These hold the same secrets as the file they copy.
+*.tfvars.backup-*
 !terraform.tfvars.example
 
 # Terraform plan output
