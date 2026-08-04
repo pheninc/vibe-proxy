@@ -395,6 +395,8 @@ tfvar_model_at() {
 # that section entirely and still has to have something to probe.
 MODEL_IDS=()
 MODEL_ALIASES=()
+MODEL_IN_COSTS=()
+MODEL_OUT_COSTS=()
 
 if [[ "$RESUME" == true ]]; then
   REGION="$(tfvar gcp_region || true)"
@@ -555,6 +557,78 @@ fetch_open_models() {
     sort -u
 }
 
+# Vertex AI in the Cloud Billing catalog. Stable ID; the catalog is public and
+# the same for every project.
+VERTEX_BILLING_SERVICE="services/C7E2-9256-1C43"
+
+# fetch_model_price <vertex-id> -> echoes "<input_per_token> <output_per_token>"
+#
+# LiteLLM computes spend from a price table bundled in its image, and that table
+# is wrong for Vertex MaaS models — it carries $1.00/$4.00 per 1M for qwen3-coder
+# where Vertex charges $0.22/$1.80. No bill changes as a result, because Google
+# meters independently, but LiteLLM enforces per-user budgets against its own
+# figure. Left alone, a $10 cap stops a developer at roughly $2.40 of real spend.
+#
+# So read the real rate rather than asking the admin to know this. The billing
+# catalog is authoritative and needs no extra credentials; the public pricing
+# page does not publish open-model rates at all.
+#
+# Matching is fuzzy because SKU descriptions are not model IDs — "Qwen3
+# coder-480b-a35b-instruct Input Token" against
+# qwen/qwen3-coder-480b-a35b-instruct-maas. Both sides are reduced to
+# alphanumerics and tested for containment. Some SKUs are abbreviated past the
+# point of matching (gemma-4-26b-a4b-it bills as plain "Gemma-4"), which is why
+# a miss has to be reported rather than guessed at.
+#
+# Batch and cached SKUs are excluded: they are different rates for different
+# request shapes, and picking one up here would be worse than finding nothing.
+fetch_model_price() {
+  local id="$1" needle token page resp hits all="" in out
+  needle="$(printf '%s' "${id#*/}" | sed 's/-maas$//' |
+    tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')"
+  [[ -n "$needle" ]] || return 1
+  token="$(gcloud auth print-access-token 2>/dev/null)" || return 1
+  [[ -n "$token" ]] || return 1
+
+  page=""
+  while :; do
+    resp="$(curl -sS --max-time 40 \
+      -H "Authorization: Bearer $token" \
+      -H "X-Goog-User-Project: $PROJECT_ID" \
+      "https://cloudbilling.googleapis.com/v1/${VERTEX_BILLING_SERVICE}/skus?pageSize=5000&pageToken=${page}" \
+      2>/dev/null)" || return 1
+    hits="$(printf '%s' "$resp" | jq -r --arg n "$needle" '
+      def norm: ascii_downcase | gsub("[^a-z0-9]"; "");
+      def rate: .pricingInfo[0].pricingExpression.tieredRates[0].unitPrice
+                | ((.units // "0" | tonumber) + ((.nanos // 0) / 1000000000));
+      .skus[]
+      | select(.description | test("Model as a Service"))
+      | select(.description | test("Batch|Cached") | not)
+      | select((.description | norm) | contains($n))
+      | if (.description | test("Input Token")) then "in \(rate)"
+        elif (.description | test("Output Token")) then "out \(rate)"
+        else empty end' 2>/dev/null)"
+    [[ -n "$hits" ]] && all="$all$hits"$'\n'
+    # Input and output SKUs routinely land on different pages, so both have to
+    # be accumulated before deciding anything.
+    page="$(printf '%s' "$resp" | jq -r '.nextPageToken // empty' 2>/dev/null)"
+    [[ -n "$page" ]] || break
+  done
+
+  in="$(printf '%s' "$all" | awk '$1=="in"  {print $2; exit}')"
+  out="$(printf '%s' "$all" | awk '$1=="out" {print $2; exit}')"
+  [[ -n "$in" && -n "$out" ]] || return 1
+  # The API returns exponent notation. Terraform accepts it, but a tfvars an
+  # admin has to read and sanity-check against a pricing page should not.
+  printf '%s %s' "$(to_decimal "$in")" "$(to_decimal "$out")"
+}
+
+# 9e-08 -> 0.00000009. Ten places covers the smallest per-token rate in the
+# catalog with room to spare.
+to_decimal() {
+  awk -v v="$1" 'BEGIN { s = sprintf("%.10f", v); sub(/0+$/, "", s); print s }'
+}
+
 MODEL_LIST="$(fetch_models || true)"
 OPEN_MODEL_LIST="$(fetch_open_models || true)"
 
@@ -682,8 +756,30 @@ add_model() {
     fi
   done
 
+  local in_cost="" out_cost="" price=""
+  if [[ "$id" == */* ]]; then
+    printf '  %sreading the real rate from the billing catalog...%s\n' "$DIM" "$RESET"
+    if price="$(fetch_model_price "$id")"; then
+      in_cost="${price%% *}"
+      out_cost="${price##* }"
+      printf '  %s✓%s $%s in / $%s out per 1M tokens\n' "$GREEN" "$RESET" \
+        "$(awk -v v="$in_cost" 'BEGIN{printf "%.2f", v*1000000}')" \
+        "$(awk -v v="$out_cost" 'BEGIN{printf "%.2f", v*1000000}')"
+    else
+      # Not fatal, and not silent. Without an override LiteLLM bills against its
+      # own table, which is wrong for these models in the direction that
+      # throttles developers early.
+      printf '  %sCould not find this model in the billing catalog.%s\n' "$YELLOW" "$RESET"
+      printf '  %sLiteLLM will price it from its bundled table, which is wrong for\n' "$DIM"
+      printf '  several MaaS models — budgets may deplete faster than real spend.\n'
+      printf '  See documentation/COSTS.md Annexure A to set the rate by hand.%s\n' "$RESET"
+    fi
+  fi
+
   MODEL_IDS+=("$id")
   MODEL_ALIASES+=("$alias")
+  MODEL_IN_COSTS+=("$in_cost")
+  MODEL_OUT_COSTS+=("$out_cost")
   printf '  selected: %s%s\n' "$id" \
     "$([[ "$alias" != "$id" ]] && printf ' (as "%s")' "$alias")"
 }
@@ -772,8 +868,20 @@ head2 "Writing configuration"
   printf 'vertex_location = "%s"\n\n' "$VERTEX_LOCATION"
   printf 'models = [\n'
   for _i in "${!MODEL_IDS[@]}"; do
-    printf '  { alias = "%s", vertex_model = "%s" },\n' \
-      "${MODEL_ALIASES[$_i]}" "${MODEL_IDS[$_i]}"
+    if [[ -n "${MODEL_IN_COSTS[$_i]}" && -n "${MODEL_OUT_COSTS[$_i]}" ]]; then
+      # Read from the billing catalog at selection time. Present because
+      # LiteLLM's bundled price table is wrong for these models and is what
+      # per-user budgets are enforced against.
+      printf '  {\n'
+      printf '    alias                 = "%s"\n' "${MODEL_ALIASES[$_i]}"
+      printf '    vertex_model          = "%s"\n' "${MODEL_IDS[$_i]}"
+      printf '    input_cost_per_token  = %s\n' "${MODEL_IN_COSTS[$_i]}"
+      printf '    output_cost_per_token = %s\n' "${MODEL_OUT_COSTS[$_i]}"
+      printf '  },\n'
+    else
+      printf '  { alias = "%s", vertex_model = "%s" },\n' \
+        "${MODEL_ALIASES[$_i]}" "${MODEL_IDS[$_i]}"
+    fi
   done
   printf ']\n\n'
   printf 'database_mode = "%s"\n' "$DATABASE_MODE"

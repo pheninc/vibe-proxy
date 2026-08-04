@@ -74,6 +74,11 @@ vertex_location = "global"
 #     output_cost_per_token = 0.0000018
 #   },
 #
+# ./setup.sh reads these from the billing catalog and fills them in when you
+# select an open model, so this is only needed when configuring by hand — or for
+# the few models whose SKU description is too abbreviated to match, which setup
+# reports rather than guessing at.
+#
 # Leave them unset for Gemini, whose bundled prices are correct.
 
 models = [
