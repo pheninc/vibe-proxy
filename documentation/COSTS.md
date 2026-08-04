@@ -307,26 +307,51 @@ in the spend logs with `cached_tokens` passed through.
 | `gemini-3.5-flash-lite` | $0.30 / $2.50 | correct |
 | **`qwen3-coder`** | **$1.00 / $4.00** | **$0.22 / $1.80** |
 
-A 33-in/78-out request was billed by the proxy at $0.000343 against an actual
-Vertex cost of $0.000148 — **2.3× over**.
+**This is not a billing error.** Google meters and bills independently of the
+proxy, at the real rate. The invoice is correct. What is wrong is LiteLLM's own
+accounting — the spend it writes to the database, reports through
+`vibe-admin.sh usage report`, and **enforces budgets against**.
+
+The size of the error depends on the traffic shape, because input is overstated
+4.55× and output only 2.2×. Coding traffic is heavily input-weighted, so the
+input error dominates:
+
+| Workload | Real Vertex | LiteLLM records | Overstated |
+| --- | --- | --- | --- |
+| 33 in / 78 out (a trivial probe) | $0.000148 | $0.000343 | 2.3× |
+| 458,946 in / 10,353 out (a real session) | $0.120 | $0.500 | **4.2×** |
 
 Consequences, in the order they will bite:
 
-- **Per-user budgets deplete ~2.3× too fast.** This fails safe — a developer is
-  cut off early rather than overspending — but the cap no longer means what it
-  says.
-- **`vibe-admin.sh usage report` overstates the bill** for any MaaS model, and
-  will not reconcile against the GCP invoice.
+- **Per-user budgets deplete ~4× too fast on real traffic.** A $10 cap stops a
+  developer at roughly $2.40 of actual spend. This fails safe, but the cap means
+  much less than it says — size budgets accordingly, or override the price.
+- **`vibe-admin.sh usage report` will not reconcile against the GCP invoice**
+  for any MaaS model, and the gap is not a constant factor.
 - **The projections in this annexure are the real rates**, not what the proxy
   reports. Do not use `usage report` to check the numbers above.
 
-LiteLLM's price table is bundled with the pinned image and is not authoritative
-for models Google has repriced or that the image predates. The Cloud Billing
-Catalog is. This is worth checking for **any** model added to `tfvars` — the
-Gemini entries happen to be right, which makes the failure easy to miss.
+This is an upstream data bug, not image drift. LiteLLM's current
+`model_prices_and_context_window.json` on `main` carries $1.00/$4.00 for
+`vertex_ai/qwen/qwen3-coder-480b-a35b-instruct-maas`, while the *same file*
+prices the identical model correctly at $0.22/$1.80 under its Bedrock key. The
+same table also lists one Qwen entry at $100,000 per 1M tokens, so this is a
+data-quality problem rather than a single stale row.
 
-A per-model price override in the config template would fix the reporting.
-Until then, treat MaaS spend figures from the proxy as an upper bound.
+Two things follow. Check any model added to `tfvars` against the billing
+catalog — the Gemini entries happen to be right, which makes the failure easy
+to miss. And prefer a per-model override in the config template to trusting the
+bundled table:
+
+```yaml
+  - model_name: qwen3-coder
+    litellm_params:
+      model: vertex_ai/qwen/qwen3-coder-480b-a35b-instruct-maas
+      input_cost_per_token: 0.00000022
+      output_cost_per_token: 0.0000018
+```
+
+Until that exists, treat MaaS spend figures from the proxy as an upper bound.
 
 ## Reproducing this
 
