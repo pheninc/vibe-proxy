@@ -52,3 +52,19 @@ jobs:
       # or never created.
       - name: verify relative links resolve
         run: ./scripts/check-links.sh
+
+  internal-refs:
+    name: internal reference guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # This repository is public and may sync from a private template, so an
+      # internal reference reaching main is not recoverable. The structural
+      # patterns always run; the sibling-project names come from a repository
+      # variable so they are never committed here. A fork without the variable
+      # gets the structural half and says so.
+      - name: check for internal references
+        env:
+          INTERNAL_NAMES: ${{ vars.INTERNAL_NAMES }}
+        run: ./scripts/check-internal-refs.sh

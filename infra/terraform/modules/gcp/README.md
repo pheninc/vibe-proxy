@@ -7,7 +7,7 @@ usage auditing.
 Baseline infrastructure cost is roughly $0.30/month in the default
 configuration. Model tokens are the real bill.
 
-> **Not synced from claude-template.** This module is authored in vibe-proxy,
+> **Not synced from an upstream template.** This module is authored in vibe-proxy,
 > so its files deliberately carry no `template-sync:` directive — claiming one
 > would signal that `sync.sh pull` manages them, which it does not. The
 > canonical 4-file shape (`main.tf` + `variables.tf` + `outputs.tf` +

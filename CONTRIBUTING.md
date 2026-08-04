@@ -40,7 +40,7 @@ history — make it read well on its own.
 
 ## Local checks
 
-Run these before pushing; CI runs the same three:
+Run these before pushing; CI runs the same four:
 
 ```bash
 terraform -chdir=infra/terraform fmt -check -recursive -diff
@@ -48,7 +48,51 @@ terraform -chdir=infra/terraform init -backend=false && \
 terraform -chdir=infra/terraform validate
 shellcheck --severity=warning setup.sh scripts/*.sh
 ./scripts/check-links.sh
+./scripts/check-internal-refs.sh
 ```
+
+## The internal reference guard
+
+`scripts/check-internal-refs.sh` fails the build when something internal reaches
+this public repository. It exists because history is a one-way door: every other
+mistake in this project is recoverable, and this one isn't.
+
+It runs two layers.
+
+**Structural patterns** are committed in the script. They match the *shape* of a
+real deployment identifier — a 12-digit project number, a billing account ID, a
+generated `*.a.run.app` hostname, an RFC1918 host address, a concrete GCP project
+ID, a non-`example.com` email, a `template-sync:` frontmatter directive. They
+disclose nothing by being written down, so they run for everyone, forks included.
+
+**A literal name list** — sibling project names, retired codenames — is loaded at
+run time and is *never* committed. Writing those names into a tracked file would
+perform exactly the disclosure the check prevents. The script reads the first of:
+
+| Source | Use |
+|---|---|
+| `INTERNAL_NAMES_FILE=<path>` | A list kept outside the repo |
+| `.internal-names` at the repo root | Local work; gitignored |
+| `INTERNAL_NAMES` (comma or newline separated) | CI, from the `INTERNAL_NAMES` repository variable |
+
+One name per line, `#` starts a comment, matching is case-insensitive and
+literal. With no list loaded the script says so loudly, runs the structural half,
+and passes — a fork has no business knowing the names.
+
+**If it fires,** remove the reference rather than rewording it, and if the commit
+is already pushed, say so on the issue. The reference in history is the part that
+matters, not the one in the working tree.
+
+**If it's a false positive,** put `internal-refs-allow` on the offending line.
+Use it for a doc that has to show a realistic-looking identifier, and never on a
+real one. Prefer an obvious placeholder — the existing docs use
+`vibe-proxy-abc123-uc.a.run.app` and `YOUR_PROJECT`, both of which the patterns
+already ignore by design.
+
+**A `template-sync:` directive is always a finding.** Every file here is authored
+in this repo, so a directive means the file arrived from the private template via
+`sync.sh pull` — which copies with `cp` and so is invisible to any editor hook.
+That is the specific hazard this guard was built for.
 
 ## Things this project deliberately does not do
 
