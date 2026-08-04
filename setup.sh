@@ -391,10 +391,21 @@ tfvar_model_at() {
     sed -n "$1p"
 }
 
+# Declared here rather than in the models section because the resume path skips
+# that section entirely and still has to have something to probe.
+MODEL_IDS=()
+MODEL_ALIASES=()
+
 if [[ "$RESUME" == true ]]; then
   REGION="$(tfvar gcp_region || true)"
   VERTEX_LOCATION="$(tfvar vertex_location || true)"
   [[ -n "$REGION" ]] || die "Could not read gcp_region from ${TFVARS/#$REPO_ROOT\//}. Re-run and choose option 2 to reconfigure."
+  # Every model, not the first two. Resuming with a third configured by hand and
+  # silently dropping it from the checks is how a deployment reaches apply with
+  # a model nobody verified.
+  while IFS= read -r _m; do
+    [[ -n "$_m" ]] && MODEL_IDS+=("$_m")
+  done < <(sed -n 's/.*vertex_model[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$TFVARS")
   MODEL_CHAT="$(tfvar_model_at 1)"
   MODEL_FAST="$(tfvar_model_at 2)"
   note "Region: $REGION   Vertex: ${VERTEX_LOCATION:-$REGION}"
@@ -494,28 +505,58 @@ esac
 # ---------------------------------------------------------------------------
 head2 "3. Models"
 cat <<EOF
-The proxy exposes two models: one for chat and edits, one for inline
-autocomplete.
+The proxy exposes a model for chat and edits, one for inline autocomplete, and
+optionally more.
 
 ${BOLD}Autocomplete dominates the bill.${RESET} It fires on almost every pause in typing,
 generating far more requests than chat does. Keeping it on a lite tier matters
 more than anything else you will set here.
+
+Open-weight models — Qwen, gpt-oss, Gemma, DeepSeek — are also offered below.
+They are served by Vertex the same way Gemini is, with nothing to host, and the
+coding-focused ones are several times cheaper. See documentation/COSTS.md,
+Annexure A, for measured prices and which ones actually generate usable code.
 
 EOF
 
 # Reads the live publisher-model catalog. This is `model-garden`, not
 # `gcloud ai models list` — the latter returns the project's Model Registry
 # (models you uploaded yourself) and never contains Gemini.
+# --billing-project is not redundant with --project. The catalog lives behind
+# aiplatform.googleapis.com, which bills the *quota* project, and user ADC
+# frequently has none set — in which case gcloud charges its own default client
+# project and the call fails with SERVICE_DISABLED. Without this the list comes
+# back empty and the picker silently falls back to built-in suggestions.
 fetch_models() {
   gcloud ai model-garden models list \
-    --model-filter=gemini --limit=200 --project="$PROJECT_ID" 2>/dev/null |
+    --model-filter=gemini --limit=200 --project="$PROJECT_ID" \
+    --billing-project="$PROJECT_ID" 2>/dev/null |
     grep -oiE 'gemini[a-z0-9._-]*' |
     tr '[:upper:]' '[:lower:]' |
     sed 's/[._-]*$//' |
     sort -u
 }
 
+# Open-weight models served through Vertex Model-as-a-Service. Their IDs carry a
+# publisher prefix and an @version suffix — `qwen/qwen3-coder-...-maas@001` — and
+# the version is dropped because Vertex resolves the bare ID.
+#
+# OCR and embedding models are filtered out: they are in the same catalog, they
+# are not chat models, and offering them here would only produce a deployment
+# that 400s on every IDE request.
+fetch_open_models() {
+  gcloud ai model-garden models list \
+    --model-filter=maas --limit=200 --project="$PROJECT_ID" \
+    --billing-project="$PROJECT_ID" 2>/dev/null |
+    awk '{ print $1 }' |
+    grep -E '^[a-z0-9.-]+/[a-z0-9._-]+-maas' |
+    sed 's/@[0-9]*$//' |
+    grep -viE '(-ocr-|e5-|embedding)' |
+    sort -u
+}
+
 MODEL_LIST="$(fetch_models || true)"
+OPEN_MODEL_LIST="$(fetch_open_models || true)"
 
 # The catalog sits behind aiplatform.googleapis.com, which is not enabled on a
 # fresh project. Rather than fall back to a hardcoded list that goes stale —
@@ -538,7 +579,7 @@ if [[ -z "$MODEL_LIST" ]]; then
 fi
 
 if [[ -n "$MODEL_LIST" ]]; then
-  printf '%sGemini models available in %s:%s\n\n' "$BOLD" "$PROJECT_ID" "$RESET"
+  printf '%sModels available in %s:%s\n\n' "$BOLD" "$PROJECT_ID" "$RESET"
 else
   MODEL_LIST="gemini-3.6-flash
 gemini-3.5-flash
@@ -547,6 +588,16 @@ gemini-3.5-flash-lite
 gemini-2.5-flash-lite"
   printf '%sShowing built-in suggestions, not your live catalog.%s\n' "$YELLOW" "$RESET"
   printf 'Google changes the model list often, so verify these after deploying.\n\n'
+fi
+
+# Open models go after the Gemini ones so the numbering of the common choices
+# does not shift for anyone following the README. If the catalog could not be
+# read there is deliberately no built-in fallback list: availability varies far
+# more by project than Gemini's does, and a stale suggestion here would be
+# offering something that cannot be deployed.
+if [[ -n "$OPEN_MODEL_LIST" ]]; then
+  MODEL_LIST="$MODEL_LIST
+$OPEN_MODEL_LIST"
 fi
 
 # Numbered picker. Accepts an index or any model ID typed directly, since the
@@ -562,8 +613,10 @@ choose_model() {
 
   for m in "${opts[@]}"; do
     case "$m" in
-      *lite*) printf '  %2d) %-28s %scheapest — best for autocomplete%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
-      *pro*) printf '  %2d) %-28s %shighest quality, several times the cost%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      */*coder*) printf '  %2d) %-44s %sopen-weight — cheapest that codes well%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      */*) printf '  %2d) %-44s %sopen-weight%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      *lite*) printf '  %2d) %-44s %scheapest — best for autocomplete%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      *pro*) printf '  %2d) %-44s %shighest quality, several times the cost%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
       *) printf '  %2d) %s\n' "$i" "$m" >&2 ;;
     esac
     i=$((i + 1))
@@ -593,12 +646,70 @@ choose_model() {
   die "No valid model selected after 3 attempts."
 }
 
+# For Gemini the alias and the Vertex ID are the same string, so nothing has to
+# be asked. Open-weight IDs are not: `qwen/qwen3-coder-480b-a35b-instruct-maas`
+# is what Vertex needs and not something anyone wants to type into an IDE every
+# day, so the two are carried separately from here on.
+model_default_alias() {
+  local n="${1#*/}" # drop the publisher prefix
+  n="${n%-maas}"    # and the MaaS suffix
+  # Most of what remains is parameter counts and variant tags. The first two
+  # segments are the part a human recognises: qwen3-coder, gpt-oss, glm-4.7.
+  case "$n" in
+    *-*-*) printf '%s' "$(printf '%s' "$n" | cut -d- -f1,2)" ;;
+    *) printf '%s' "$n" ;;
+  esac
+}
+
+# add_model <vertex-id>
+add_model() {
+  local id="$1" alias="$1" existing
+  if [[ "$id" == */* ]]; then
+    alias="$(ask "  Alias developers will type for it" "$(model_default_alias "$id")")"
+    [[ -n "$alias" ]] || alias="$(model_default_alias "$id")"
+  fi
+
+  # Aliases are the keys LiteLLM routes on, so two models sharing one is not a
+  # cosmetic problem — it is a config where one of them is unreachable. The
+  # derived alias collides readily: qwen3-next-80b-a3b-instruct and
+  # qwen3-next-80b-a3b-thinking both shorten to "qwen3-next".
+  for existing in ${MODEL_ALIASES+"${MODEL_ALIASES[@]}"}; do
+    if [[ "$existing" == "$alias" ]]; then
+      printf '  %sAlias "%s" is already used by another model.%s\n' \
+        "$YELLOW" "$alias" "$RESET"
+      alias="$(ask "  A different alias for it" "${alias}-2")"
+      break
+    fi
+  done
+
+  MODEL_IDS+=("$id")
+  MODEL_ALIASES+=("$alias")
+  printf '  selected: %s%s\n' "$id" \
+    "$([[ "$alias" != "$id" ]] && printf ' (as "%s")' "$alias")"
+}
+
 MODEL_CHAT="$(choose_model "Chat / edit model" "gemini-3.6-flash")"
-printf '  selected: %s\n\n' "$MODEL_CHAT"
+add_model "$MODEL_CHAT"
+printf '\n'
 
 printf '%sAutocomplete — keep this on a lite tier.%s\n\n' "$BOLD" "$RESET"
 MODEL_FAST="$(choose_model "Autocomplete model" "gemini-3.5-flash-lite")"
-printf '  selected: %s\n' "$MODEL_FAST"
+add_model "$MODEL_FAST"
+
+# A third slot covers the common case this script previously could not express:
+# keeping Gemini for autocomplete while putting chat — or a second opinion — on
+# a cheaper open-weight model. Adding it here rather than by hand matters,
+# because a hand-added entry is discarded the next time this script runs.
+printf '\n'
+if [[ -n "$OPEN_MODEL_LIST" ]] && confirm "Add another model?"; then
+  printf '\n'
+  # Defaulted rather than left blank: choose_model dies after three empty
+  # answers, and dying here would discard every question already answered.
+  OPEN_DEFAULT="$(printf '%s\n' "$OPEN_MODEL_LIST" | grep -m1 'coder' ||
+    printf '%s\n' "$OPEN_MODEL_LIST" | head -1)"
+  MODEL_EXTRA="$(choose_model "Additional model" "$OPEN_DEFAULT")"
+  [[ -n "$MODEL_EXTRA" ]] && add_model "$MODEL_EXTRA"
+fi
 
 # ---------------------------------------------------------------------------
 head2 "4. Spending limits"
@@ -660,8 +771,10 @@ head2 "Writing configuration"
   printf 'gcp_region      = "%s"\n' "$REGION"
   printf 'vertex_location = "%s"\n\n' "$VERTEX_LOCATION"
   printf 'models = [\n'
-  printf '  { alias = "%s", vertex_model = "%s" },\n' "$MODEL_CHAT" "$MODEL_CHAT"
-  printf '  { alias = "%s", vertex_model = "%s" },\n' "$MODEL_FAST" "$MODEL_FAST"
+  for _i in "${!MODEL_IDS[@]}"; do
+    printf '  { alias = "%s", vertex_model = "%s" },\n' \
+      "${MODEL_ALIASES[$_i]}" "${MODEL_IDS[$_i]}"
+  done
   printf ']\n\n'
   printf 'database_mode = "%s"\n' "$DATABASE_MODE"
   [[ -n "$DATABASE_URL" ]] && printf 'database_url  = "%s"\n' "$DATABASE_URL"
@@ -700,17 +813,50 @@ vertex_host() {
 }
 
 # probe_model <location> <model> -> echoes the HTTP status
+#
+# Two model families, two request shapes. Gemini answers on the publisher
+# endpoint with `contents`; open-weight MaaS models answer on the shared
+# OpenAI-compatible endpoint with `messages`, and probing one with the other's
+# shape fails in a way that looks exactly like the model not existing.
+#
+# The open-weight branch also reports its unavailability differently: HTTP 400
+# with "not available in region" or "only available via global endpoint", where
+# Gemini returns a plain 404. Both are mapped to 404 below so the existing
+# wrong-region recovery — which is the same recovery — can handle them.
 probe_model() {
-  local loc="$1" m="$2" token
+  # Not named `status`: that is read-only in zsh, and this file gets sourced by
+  # hand often enough that the assignment failing silently is a real cost.
+  local loc="$1" m="$2" token host body http_status
   token="$(gcloud auth application-default print-access-token 2>/dev/null)" || return 1
   [[ -n "$token" ]] || return 1
-  curl -sS --max-time 25 -o /dev/null -w '%{http_code}' \
+  host="$(vertex_host "$loc")"
+
+  if [[ "$m" != */* ]]; then
+    curl -sS --max-time 25 -o /dev/null -w '%{http_code}' \
+      -H "Authorization: Bearer $token" \
+      -H "Content-Type: application/json" \
+      -H "x-goog-user-project: $PROJECT_ID" \
+      "https://${host}/v1/projects/${PROJECT_ID}/locations/${loc}/publishers/google/models/${m}:generateContent" \
+      -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":1}}' \
+      2>/dev/null
+    return 0
+  fi
+
+  body="$(curl -sS --max-time 40 -w '\n%{http_code}' \
     -H "Authorization: Bearer $token" \
     -H "Content-Type: application/json" \
     -H "x-goog-user-project: $PROJECT_ID" \
-    "https://$(vertex_host "$loc")/v1/projects/${PROJECT_ID}/locations/${loc}/publishers/google/models/${m}:generateContent" \
-    -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":1}}' \
-    2>/dev/null
+    "https://${host}/v1/projects/${PROJECT_ID}/locations/${loc}/endpoints/openapi/chat/completions" \
+    -d "$(printf '{"model":"%s","messages":[{"role":"user","content":"ping"}],"max_tokens":16}' "$m")" \
+    2>/dev/null)" || return 1
+
+  http_status="$(printf '%s' "$body" | tail -1)"
+  if [[ "$http_status" == 400 ]] &&
+    printf '%s' "$body" | grep -qiE 'not available in region|only available via global'; then
+    printf '404'
+    return 0
+  fi
+  printf '%s' "$http_status"
 }
 
 MODELS_OK=true
@@ -718,7 +864,7 @@ GLOBAL_WORKS=false
 if ! command -v curl >/dev/null 2>&1; then
   note "  Skipped — curl not found."
 else
-  for m in "$MODEL_CHAT" "$MODEL_FAST"; do
+  for m in "${MODEL_IDS[@]}"; do
     # A tfvars with a single model leaves the second empty on the resume path.
     [[ -n "$m" ]] || continue
     CODE="$(probe_model "$VERTEX_LOCATION" "$m" || true)"
