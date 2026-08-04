@@ -148,3 +148,203 @@ In descending order of effectiveness:
 Review `vibe-admin.sh usage report --days 7` for the first few weeks. Real usage
 patterns are rarely what anyone predicts, and one week of data beats any estimate
 on this page.
+
+---
+
+# Annexure A — Open-weight models on Vertex MaaS
+
+*Measured 2026-08-04 against a live project. Prices from the Cloud Billing
+Catalog API (`services/C7E2-9256-1C43`), not the pricing pages, which do not
+publish an open-model table. Behaviour from real API calls, not documentation.*
+
+Vertex AI serves open-weight models — Qwen, DeepSeek, gpt-oss, Gemma, GLM and
+others — as **Model as a Service**: a serverless per-token API with nothing to
+host. They are reachable through this proxy exactly like a Gemini model, by
+adding an entry to the `models` list.
+
+**None of them are free.** Every MaaS model bills per token from the first
+request. There is no free tier and no zero-cost SKU. The only free thing on
+Vertex is the $300 new-account credit.
+
+## Everything worth having runs at `global`
+
+This is the single most useful fact here, and it is not documented anywhere
+obvious. Asking for these models in `us-central1` returns **HTTP 400**:
+
+```
+gemma-4-26b-a4b-it-maas  → "only available via global endpoint"
+minimax-m2-maas          → "only available via global endpoint"
+qwen3-next-80b-a3b       → "not available in region 'us-central1'"
+qwen3-235b / qwen3-coder → "not available in region 'us-central1'"
+glm-4.7-maas             → "not available in region 'us-central1'"
+```
+
+All of them return **200 at `global`** — the same endpoint the Gemini 3.x models
+already require. So an open model can sit in the `models` list **alongside
+Gemini with no change to `vertex_location`**.
+
+The exception is the older generation: `deepseek-r1-0528-maas` serves from
+`us-central1` and 404s at `global`. It is also the most expensive model on the
+list. If you were avoiding open models because they seemed to need a different
+region than Gemini, that was true only of the one you would not choose anyway.
+
+## Prices, per 1M tokens
+
+| Model | In | Out | Cached in |
+| --- | --- | --- | --- |
+| `openai/gpt-oss-120b-maas` | $0.09 | $0.36 | — |
+| `google/gemma-4-26b-a4b-it-maas` | $0.15 | $0.60 | $0.01 |
+| `qwen/qwen3-next-80b-a3b-instruct-maas` | $0.15 | $1.20 | — |
+| `qwen/qwen3-235b-a22b-instruct-2507-maas` | $0.22 | $0.88 | — |
+| `qwen/qwen3-coder-480b-a35b-instruct-maas` | $0.22 | $1.80 | $0.02 |
+| `minimaxai/minimax-m2-maas` | $0.30 | $1.20 | $0.03 |
+| `deepseek-ai/deepseek-v3.2-maas` | $0.56 | $1.68 | — |
+| `zai-org/glm-4.7-maas` | $0.60 | $2.20 | $0.06 |
+| `meta/llama-3.3-70b-instruct-maas` | $0.72 | $0.72 | — |
+| `zai-org/glm-5-maas` | $1.00 | $3.20 | $0.10 |
+| `deepseek-ai/deepseek-r1-0528-maas` | $1.35 | $5.40 | — |
+
+DeepSeek R1 is roughly 2.5× the price of DeepSeek's own API for the same model.
+
+## Caching is what actually decides the bill
+
+Coding traffic is enormously input-heavy — a measured real session ran at a
+**44:1 input-to-output ratio**, because every request carries file context. On
+that shape, the cached input rate matters more than the headline rate.
+
+Sending an identical 7.8k-token request twice, and reading `cached_tokens` back:
+
+| Model | Cached on 2nd call | Cost, call 1 → call 2 |
+| --- | --- | --- |
+| `qwen3-coder-480b` | 7,834 / 7,836 | $0.00223 → **$0.00067** (−70%) |
+| `minimax-m2` | 7,908 / 7,910 | $0.00342 → $0.00116 (−66%) |
+| `glm-4.7` | 7,744 / 7,772 | $0.00906 → $0.00488 (−46%) |
+| `gpt-oss-120b` | **0** | no change |
+| `qwen3-next-80b` | **0** | no change |
+| `gemma-4-26b` | 4 | no change |
+| `qwen3-235b` | 2 | no change |
+
+**A missing cached-input SKU in the table above predicts no caching in
+practice.** `gpt-oss-120b` has the lowest list price of any model here and never
+caches, which erases most of its advantage on this workload.
+
+## Cheapest on paper is not cheapest in practice
+
+Projected on the measured session (458,946 in / 10,353 out) at a 55% cache hit
+rate, the rate observed on real Gemini traffic:
+
+| Model | Projected session | Measured per call, cache warm |
+| --- | --- | --- |
+| `gpt-oss-120b` | $0.045 | $0.00118 |
+| **`qwen3-coder-480b`** | **$0.069** | **$0.00067** |
+| `gemma-4-26b` | $0.075 | $0.00158 |
+| `minimax-m2` | $0.082 | $0.00116 |
+| *gemini-3.5-flash-lite* | *$0.164* | — |
+| *gemini-3.6-flash (actual bill)* | *$0.43* | — |
+
+`gpt-oss-120b` wins on the projection and loses on the measurement. It emitted
+**1,300–2,000 output tokens** on a task where `qwen3-coder` used **284**, nearly
+all of it internal reasoning you pay for and never see. Cheap rate, expensive
+habits.
+
+## Generated-code quality, tested rather than assumed
+
+Each model was given this repository's own `scripts/vibe-admin.sh` (7.8k tokens)
+and asked for a new function in house style. Output was then syntax-checked with
+`bash -n`, compiled with `jq`, and **executed against sample data**.
+
+| Model | bash | jq | Ran correctly | |
+| --- | --- | --- | --- | --- |
+| `qwen3-coder-480b` | pass | pass | **yes** | ✅ |
+| `minimax-m2` | pass | pass | yes | ⚠️ leaks `<think>` into content |
+| `gpt-oss-120b` | pass | pass | plausible | ⚠️ wrong naming, heavy reasoning |
+| `qwen3-235b` | pass | pass | **no** — limit silently ignored | ❌ |
+| `qwen3-next-80b` | pass | pass | **no** — `jq: Could not open file n=2` | ❌ |
+| `gemma-4-26b` | pass | **fail** | hallucinated `enumerate/0` | ❌ |
+| `glm-4.7` | — | — | **produced no output at all** | ❌ |
+
+All seven correctly used real helpers from the script (`require_database`,
+`api`, `die`, `$BOLD`) — none invented a project API. They separated entirely on
+`jq` correctness.
+
+Note the failure mode in the middle rows: code that passes every static check and
+then quietly ignores an argument. A syntax check is not evidence a model can
+code.
+
+## Recommendation
+
+**`qwen/qwen3-coder-480b-a35b-instruct-maas`** — roughly **6× cheaper than
+gemini-3.6-flash** and **2.4× cheaper than flash-lite** on this workload, the
+only model that produced correct code on the first attempt, a 99.97% cache hit
+rate, and ~3s responses. Nothing here is free; this is the cheap one that works.
+
+Two disqualifications worth recording, because both look fine until they are in
+front of a developer:
+
+- **`glm-4.7` returned empty content on every attempt**, spending 2,000 tokens
+  on reasoning and 42 seconds to produce nothing. `gpt-oss-120b` did the same
+  once. This is the same defect tracked for Gemini in issue #32, and it is not
+  specific to Gemini — reasoning models exhaust `max_tokens` before emitting any
+  content. Raise `max_tokens` before putting any reasoning model in front of an
+  IDE.
+- **`minimax-m2` emits `<think>` blocks inside `content`**, not in a separate
+  field. The reasoning arrives in the editor as if it were the answer.
+
+## LiteLLM's own prices for MaaS models are wrong
+
+Verified end to end on 2026-08-04 by adding `qwen3-coder` to `terraform.tfvars`
+and sending a real request through the proxy.
+
+Everything works: the model string `vertex_ai/qwen/qwen3-coder-480b-a35b-instruct-maas`
+is accepted, appears in `/v1/models`, returns clean completions, and is recorded
+in the spend logs with `cached_tokens` passed through.
+
+**But the recorded spend is wrong.** `GET /model/info` reports:
+
+| Model | LiteLLM's rate | Actual Vertex rate |
+| --- | --- | --- |
+| `gemini-3.6-flash` | $1.50 / $7.50 | correct |
+| `gemini-3.5-flash-lite` | $0.30 / $2.50 | correct |
+| **`qwen3-coder`** | **$1.00 / $4.00** | **$0.22 / $1.80** |
+
+A 33-in/78-out request was billed by the proxy at $0.000343 against an actual
+Vertex cost of $0.000148 — **2.3× over**.
+
+Consequences, in the order they will bite:
+
+- **Per-user budgets deplete ~2.3× too fast.** This fails safe — a developer is
+  cut off early rather than overspending — but the cap no longer means what it
+  says.
+- **`vibe-admin.sh usage report` overstates the bill** for any MaaS model, and
+  will not reconcile against the GCP invoice.
+- **The projections in this annexure are the real rates**, not what the proxy
+  reports. Do not use `usage report` to check the numbers above.
+
+LiteLLM's price table is bundled with the pinned image and is not authoritative
+for models Google has repriced or that the image predates. The Cloud Billing
+Catalog is. This is worth checking for **any** model added to `tfvars` — the
+Gemini entries happen to be right, which makes the failure easy to miss.
+
+A per-model price override in the config template would fix the reporting.
+Until then, treat MaaS spend figures from the proxy as an upper bound.
+
+## Reproducing this
+
+Prices, region availability and model behaviour all drift. To re-derive rather
+than trust the table:
+
+```sh
+# what this project can actually see
+gcloud ai model-garden models list --model-filter=maas \
+  --billing-project=YOUR_PROJECT
+
+# authoritative prices — the pricing pages omit open models entirely
+curl -s -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+     -H "X-Goog-User-Project: YOUR_PROJECT" \
+  "https://cloudbilling.googleapis.com/v1/services/C7E2-9256-1C43/skus?pageSize=5000" \
+  | jq -r '.skus[] | select(.description | test("Model as a Service")) | .description'
+```
+
+Availability in the catalog is **not** evidence a model answers.
+`llama-3.3-70b-instruct-maas` lists as predictable and returns 404 when called.
+Always confirm with a real request before committing a model to `tfvars`.
