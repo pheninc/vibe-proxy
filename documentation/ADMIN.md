@@ -146,6 +146,52 @@ Or just send a real request through a test key. `/v1/models` only reports what
 the proxy is configured to offer — it does not prove Vertex will serve it, so a
 real request is the check that counts.
 
+### Adding a model does not reach existing developers
+
+Each developer's allowed model list is written when their key is created and is
+never updated afterwards. Add a model to `terraform.tfvars`, apply, and every
+developer who already has a key is silently excluded from it.
+
+Nothing surfaces this on its own. You see the new model in `vibe-admin.sh info`;
+they see their unchanged list from `/v1/models`; neither view mentions the other.
+
+```bash
+./scripts/vibe-admin.sh models list
+```
+
+shows the deployed models, who can use each, and any gap between them:
+
+```
+Deployed but not granted
+
+  alice@example.com — missing qwen3-coder
+
+Grant with: vibe-admin.sh models grant <model> --all
+```
+
+Close it for everyone, or for named people:
+
+```bash
+./scripts/vibe-admin.sh models grant qwen3-coder --all
+./scripts/vibe-admin.sh models grant qwen3-coder --users alice@example.com,bob@example.com
+./scripts/vibe-admin.sh models revoke qwen3-coder --all
+./scripts/vibe-admin.sh user models alice@example.com gemini-3.6-flash,qwen3-coder
+```
+
+Then **tell them**. A developer cannot discover a model they have not been
+granted — `/v1/models` shows only what their key covers, by design — so the new
+model exists for them only once you say so.
+
+Two behaviours worth knowing before you use these:
+
+- **An empty allowed list means every model**, not none. `user show` renders it
+  as "all deployed models". `models grant` therefore skips such a developer
+  rather than pinning them to a narrower list, and `models revoke` will refuse
+  to remove someone's last model, because writing an empty list would hand them
+  *more* access. Use `user block` to cut off access.
+- **`user rotate` does not refresh the list.** A new key inherits the same
+  allowed models, so rotating is not a way to pick up a newly added model.
+
 If it 404s, the usual cause is `vertex_location`, not the model ID. The Gemini
 3.x models are served only from `global` and return 404 in every named region,
 `us-central1` included, while Model Garden still lists them there. `global` is
