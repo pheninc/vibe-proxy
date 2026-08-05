@@ -584,6 +584,19 @@ fetch_models() {
     grep -oiE 'gemini[a-z0-9._-]*' |
     tr '[:upper:]' '[:lower:]' |
     sed 's/[._-]*$//' |
+    # The catalog answers "which IDs start with gemini", not "which of these can
+    # hold a conversation". Embedding, text-to-speech, image, live-audio,
+    # computer-use and robotics variants are all in there, and an IDE
+    # configured with one fails on every request.
+    #
+    # The probe is not a backstop for this. Measured 2026-08-05: an embedding
+    # model 404s on the chat endpoint, but deepseek-ocr returns 200 with real
+    # content — a vision model that accepts text looks healthy to any check
+    # short of judging the output. Filtering the list is the control.
+    #
+    # fetch_open_models already excludes the same classes. Leaving this half
+    # unfiltered is what made the two disagree.
+    grep -viE '(embedding|-tts|-image|native-audio|computer-use|robotics|-ocr)' |
     sort -u
 }
 
@@ -737,8 +750,13 @@ choose_model() {
     case "$m" in
       */*coder*) printf '  %2d) %-44s %sopen-weight — cheapest that codes well%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
       */*) printf '  %2d) %-44s %sopen-weight%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
-      *lite*) printf '  %2d) %-44s %scheapest — best for autocomplete%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
-      *pro*) printf '  %2d) %-44s %shighest quality, several times the cost%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      # Anchored to the end rather than matching anywhere in the ID. The loose
+      # form recommended `gemini-3.1-flash-lite-image` — an image model — as the
+      # best choice for autocomplete. The filter in fetch_models now removes
+      # that particular ID, but a hint that reads a substring will find another
+      # one eventually.
+      *-lite | *-lite-preview) printf '  %2d) %-44s %scheapest — best for autocomplete%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      *-pro | *-pro-preview) printf '  %2d) %-44s %shighest quality, several times the cost%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
       *) printf '  %2d) %s\n' "$i" "$m" >&2 ;;
     esac
     i=$((i + 1))
