@@ -76,8 +76,30 @@ Branch from `main`, named `<type>-<issue>-<slug>` — `bug-12-cold-start-timeout
 fine.
 
 Commit subjects use conventional-commit shape: `fix(sync): …`, `feat(cli): …`,
-`docs(admin): …`. Squash merge is the default, so the PR title is what lands in
-history — make it read well on its own.
+`docs(admin): …`.
+
+**Merge commits for work from this repo. Squash only for external
+contributions.**
+
+A branch pushed to this repository lands as a merge commit —
+`Merge pull request #46: fail the build on internal project references` — so
+every commit on it stays in history individually.
+
+That means each commit subject is read on its own, not just the PR title, and
+each commit body is where the reasoning lives. Write them for someone running
+`git log` or `git blame` a year from now with no access to the PR discussion:
+say what was wrong and why the change is right, not what the diff already
+shows.
+
+It also means a branch should be a sequence of commits worth keeping. Fold
+"fix typo" and "address review" into the commit they belong to before merging.
+
+**A PR from a fork is squashed.** Nobody outside this repo should have to learn
+its commit conventions to contribute, and their branch history is theirs — `wip`,
+`try again`, a merge from `main` halfway through. Squashing keeps `main` readable
+without asking a contributor to rewrite history they had no reason to curate.
+The PR title becomes the commit subject, so tidy it before merging; the
+`Co-authored-by` trailers GitHub generates preserve attribution.
 
 ## Local checks
 
