@@ -97,6 +97,73 @@ Three details worth getting right:
   type. Pointing it at the expensive model will burn through your budget in a
   fraction of the time and won't type-ahead noticeably better.
 
+### Which models can I use?
+
+```bash
+curl -s https://YOUR-PROXY-URL/v1/models \
+  -H "Authorization: Bearer sk-YOUR-KEY" | jq -r '.data[].id'
+```
+
+This lists what **your key** may use, not everything the proxy serves. The two
+are usually the same and occasionally are not, which matters when a model is
+missing:
+
+- **A model you expected isn't listed.** Your key's allowed list is fixed when
+  the key is created, so a model your admin added afterwards does not reach you
+  automatically. Ask them to run `vibe-admin.sh models grant <model> --users you@example.com`.
+- **You can't browse what you're missing.** There is no way to see models you
+  have not been granted — that is the point of the allowed list. New models
+  arrive by your admin telling you, not by you discovering them.
+
+Asking for anything outside the list returns `400`, not a silent fallback.
+
+### Using more than one model
+
+Give a model the `chat` role and it appears in Continue's model dropdown. List
+several and you can switch between them per conversation, which is the cheapest
+way to keep an expensive model for hard problems and a cheap one for everything
+else.
+
+```yaml
+models:
+  - name: Gemini Flash
+    provider: openai
+    model: gemini-3.6-flash
+    apiBase: https://YOUR-PROXY-URL/v1
+    apiKey: sk-YOUR-KEY
+    roles: [chat, edit, apply]
+
+  - name: Qwen Coder            # cheaper, good at code
+    provider: openai
+    model: qwen3-coder
+    apiBase: https://YOUR-PROXY-URL/v1
+    apiKey: sk-YOUR-KEY
+    roles: [chat, edit]
+
+  - name: Autocomplete
+    provider: openai
+    model: gemini-3.5-flash-lite
+    apiBase: https://YOUR-PROXY-URL/v1
+    apiKey: sk-YOUR-KEY
+    roles: [autocomplete]
+```
+
+Reload the window, and the first two appear in the dropdown at the top of the
+Continue panel. Pick one per conversation.
+
+`provider: openai` is correct for all of them, including Qwen — that field
+describes the wire format, not the vendor.
+
+**Why bother switching.** On measured traffic from this project, `qwen3-coder`
+costs roughly **a sixth** of `gemini-3.6-flash` for the same work, and it was
+the only open-weight model tested that produced correct code on the first
+attempt. If your budget is the thing limiting you, moving chat to it is the
+largest single change you can make on your own. `documentation/COSTS.md`
+Annexure A has the measurements.
+
+Autocomplete is a different matter — keep it on the lite model. It fires
+constantly and is usually the majority of the bill by volume.
+
 ### Don't set a small `max_tokens` on `gemini-3.6-flash`
 
 Most tools don't set one at all, and the default is fine. If yours does, or if
@@ -282,14 +349,9 @@ always the cause.
 stray space or a missing `sk-` prefix when you pasted it. If it looks right, ask
 your admin whether the key is still active.
 
-**`400` naming a model** — you asked for a model the proxy doesn't serve, or one
-your key isn't allowed to use. Your admin can tell you which models your key
-covers. To see what the proxy offers:
-
-```bash
-curl -s https://YOUR-PROXY-URL/v1/models \
-  -H "Authorization: Bearer sk-YOUR-KEY" | jq '.data[].id'
-```
+**`400` naming a model** — you asked for a model your key can't use. See
+"Which models can I use?" below; the list that command prints is the definitive
+answer, and anything outside it returns this error.
 
 **An empty reply, with no error** — the request succeeded and came back with
 nothing in it. Almost always `max_tokens` set too low on `gemini-3.6-flash`: it

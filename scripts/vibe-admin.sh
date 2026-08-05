@@ -443,6 +443,228 @@ cmd_user_rotate() {
 }
 
 # ---------------------------------------------------------------------------
+# models
+#
+# An empty models array on a user means "no restriction" — every deployed model
+# — not "no models". `user show` renders it as "all deployed models". That
+# inverts the obvious logic for everything below: granting to an unrestricted
+# developer is a no-op, revoking from one has to make the implicit list explicit
+# first, and revoking someone's only model would leave an empty array and hand
+# them *more* access than they had.
+#
+# /user/update replaces the array rather than merging, so every operation here
+# reads the current list, changes it, and writes the whole thing back. Sending a
+# partial list silently removes everything omitted.
+# ---------------------------------------------------------------------------
+
+# Every developer record, normalised across LiteLLM response shapes.
+_users_json() {
+  api GET "/user/list?page_size=100" |
+    jq -c '(if type == "array" then . else (.users // .data // []) end)'
+}
+
+# _models_of <email> <users-json> -> the user's models array, or nothing if the
+# developer does not exist.
+_models_of() {
+  jq -c --arg u "$1" \
+    'map(select((.user_email // .user_id) == $u)) | if length == 0 then empty else (.[0].models // []) end' \
+    <<<"$2"
+}
+
+# _set_models <email> <json-array>
+_set_models() {
+  api POST /user/update \
+    "$(jq -cn --arg u "$1" --argjson m "$2" '{user_id: $u, models: $m}')" >/dev/null
+}
+
+_deployed_models() {
+  local d
+  d="$(tf_output_json available_models 2>/dev/null)"
+  [[ -n "$d" && "$d" != "null" ]] ||
+    die "Could not read the deployed model list from Terraform outputs. Run this from the repository root against a deployed stack."
+  printf '%s' "$d"
+}
+
+# _resolve_targets <all|""> <csv> <users-json>
+_resolve_targets() {
+  if [[ "$1" == true ]]; then
+    jq -r '.[] | (.user_email // .user_id)' <<<"$3"
+  else
+    tr ',' '\n' <<<"$2" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$'
+  fi
+}
+
+cmd_models_list() {
+  require_database
+  local deployed users
+  deployed="$(_deployed_models)"
+  users="$(_users_json)" || exit 1
+
+  printf '\n%sDeployed models%s\n\n' "$BOLD" "$RESET"
+  jq -r '.[] | "  " + .' <<<"$deployed"
+
+  printf '\n%sDeveloper access%s\n\n' "$BOLD" "$RESET"
+  jq -r '
+    if length == 0 then "  EMAIL\tMODELS\n  (no developers yet)"
+    else
+      (["  EMAIL","MODELS"] | @tsv),
+      (.[] | [ "  " + (.user_email // .user_id // "-"),
+               (if ((.models // []) | length) == 0 then "all deployed models"
+                else ((.models // []) | join(", ")) end) ] | @tsv)
+    end' <<<"$users" | column -t -s $'\t'
+
+  # The reason this command exists. `user add` snapshots the model list at
+  # creation time, so a model added later reaches nobody, and neither side sees
+  # it: the admin's `info` shows the model, the developer's /v1/models does not.
+  local drift
+  drift="$(jq -r --argjson d "$deployed" '
+    [ .[]
+      | select(((.models // []) | length) > 0)
+      | {u: (.user_email // .user_id), miss: ($d - (.models // []))}
+      | select((.miss | length) > 0)
+    ]
+    | if length == 0 then empty
+      else (.[] | "  " + .u + " — missing " + (.miss | join(", "))) end' <<<"$users")"
+
+  if [[ -n "$drift" ]]; then
+    printf '\n%sDeployed but not granted%s\n\n' "$YELLOW" "$RESET"
+    printf '%s\n' "$drift"
+    printf '\nGrant with: %svibe-admin.sh models grant <model> --all%s\n' "$BOLD" "$RESET"
+  fi
+  printf '\n'
+}
+
+cmd_models_grant() {
+  require_database
+  local model="${1:?usage: vibe-admin.sh models grant <model> [--all | --users a,b]}"
+  shift
+  local all=false users_csv=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all) all=true; shift ;;
+      --users) users_csv="${2:?--users needs a value}"; shift 2 ;;
+      *) die "Unknown option '$1'. See: vibe-admin.sh help" ;;
+    esac
+  done
+  [[ "$all" == true || -n "$users_csv" ]] ||
+    die "Specify --all or --users a,b — refusing to guess who this is for."
+
+  local deployed users
+  deployed="$(_deployed_models)"
+  jq -e --arg m "$model" 'index($m)' <<<"$deployed" >/dev/null 2>&1 || die "'$model' is not deployed, so granting it would let requests through to a model that does not exist.
+
+Deployed: $(jq -r 'join(", ")' <<<"$deployed")
+
+Add it to the models list in terraform.tfvars and re-apply first."
+
+  users="$(_users_json)" || exit 1
+  local email cur
+  while IFS= read -r email; do
+    [[ -n "$email" ]] || continue
+    cur="$(_models_of "$email" "$users")"
+    if [[ -z "$cur" ]]; then
+      warn "  ${email} — no such developer, skipped"
+    elif [[ "$(jq -r 'length' <<<"$cur")" == "0" ]]; then
+      info "  ${email} — unrestricted already, nothing to change"
+    elif jq -e --arg m "$model" 'index($m)' <<<"$cur" >/dev/null 2>&1; then
+      info "  ${email} — already has ${model}"
+    else
+      _set_models "$email" "$(jq -c --arg m "$model" '. + [$m]' <<<"$cur")" || exit 1
+      ok "  ${email} — granted ${model}"
+    fi
+  done < <(_resolve_targets "$all" "$users_csv" "$users")
+}
+
+cmd_models_revoke() {
+  require_database
+  local model="${1:?usage: vibe-admin.sh models revoke <model> [--all | --users a,b]}"
+  shift
+  local all=false users_csv=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all) all=true; shift ;;
+      --users) users_csv="${2:?--users needs a value}"; shift 2 ;;
+      *) die "Unknown option '$1'. See: vibe-admin.sh help" ;;
+    esac
+  done
+  [[ "$all" == true || -n "$users_csv" ]] ||
+    die "Specify --all or --users a,b — refusing to guess who this is for."
+
+  local deployed users
+  deployed="$(_deployed_models)"
+  users="$(_users_json)" || exit 1
+
+  local email cur new
+  while IFS= read -r email; do
+    [[ -n "$email" ]] || continue
+    cur="$(_models_of "$email" "$users")"
+    if [[ -z "$cur" ]]; then
+      warn "  ${email} — no such developer, skipped"
+      continue
+    fi
+
+    if [[ "$(jq -r 'length' <<<"$cur")" == "0" ]]; then
+      # Unrestricted. Removing one model means writing out the others
+      # explicitly; writing an empty array would restore full access.
+      new="$(jq -c --arg m "$model" 'map(select(. != $m))' <<<"$deployed")"
+    else
+      new="$(jq -c --arg m "$model" 'map(select(. != $m))' <<<"$cur")"
+    fi
+
+    if [[ "$new" == "$cur" ]]; then
+      info "  ${email} — does not have ${model}"
+      continue
+    fi
+
+    # An empty allowlist means every model, so revoking the last one would grant
+    # more access than it removes. Refuse rather than silently invert.
+    if [[ "$(jq -r 'length' <<<"$new")" == "0" ]]; then
+      warn "  ${email} — refusing: ${model} is their only model, and an empty allowlist means ALL models."
+      warn "      To cut off access entirely use: vibe-admin.sh user block ${email}"
+      continue
+    fi
+
+    _set_models "$email" "$new" || exit 1
+    ok "  ${email} — revoked ${model}"
+  done < <(_resolve_targets "$all" "$users_csv" "$users")
+}
+
+cmd_user_models() {
+  require_database
+  local email="${1:?usage: vibe-admin.sh user models <email> <a,b,c|all>}"
+  # Deliberately not ${2:?...}: an empty string is the argument most in need of
+  # a real explanation here, and :? would answer it with a bash usage error.
+  [[ $# -ge 2 ]] || die "usage: vibe-admin.sh user models <email> <a,b,c|all>"
+  local csv="$2"
+
+  local deployed users cur
+  deployed="$(_deployed_models)"
+  users="$(_users_json)" || exit 1
+  cur="$(_models_of "$email" "$users")"
+  [[ -n "$cur" ]] || die "No developer '${email}'. List them with: vibe-admin.sh user list"
+
+  local new
+  if [[ "$csv" == "all" ]]; then
+    # The literal LiteLLM encoding of "no restriction".
+    new='[]'
+  else
+    new="$(jq -cn --arg s "$csv" '$s | split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(. != ""))')"
+    local unknown
+    unknown="$(jq -r --argjson d "$deployed" '. - $d | join(", ")' <<<"$new")"
+    [[ -z "$unknown" ]] || die "Not deployed: ${unknown}
+
+Deployed: $(jq -r 'join(", ")' <<<"$deployed")
+
+A key allowed a model that does not exist gets a 400 on every request to it."
+    [[ "$(jq -r 'length' <<<"$new")" != "0" ]] ||
+      die "An empty list means ALL models in LiteLLM, which is the opposite of what an empty list looks like it means. Pass 'all' if that is what you want, or use \`user block\` to remove access."
+  fi
+
+  _set_models "$email" "$new" || exit 1
+  ok "Models for ${email}: $(jq -r 'if length == 0 then "all deployed models" else join(", ") end' <<<"$new")"
+}
+
+# ---------------------------------------------------------------------------
 # usage
 # ---------------------------------------------------------------------------
 
@@ -663,11 +885,21 @@ vibe-admin.sh — administrator CLI for vibe-proxy
   user block <email>                Revoke access, keep audit history
   user unblock <email>              Restore access
   user rotate <email>               Issue a new key and block the old one
+  user models <email> <a,b|all>     Set exactly which models a developer may use
   user delete <email>               Remove the developer and their history
+
+  models list                       Deployed models, who can use each, and gaps
+  models grant <m> --all|--users    Add a model to developers' allowlists
+  models revoke <m> --all|--users   Remove one
 
   usage report [--days N]           Spend per developer
   usage flagged --pattern <regex>   Search stored prompts (review tool — read the help)
   usage prune [--days N]            Delete spend logs past the retention window
+
+Adding a model to terraform.tfvars does NOT reach existing developers — their
+allowlist is fixed when their key is created, and neither side is told. Run
+`models list` to see the gap and `models grant <model> --all` to close it, then
+tell them: a developer cannot discover a model they have not been granted.
 
 Connection details come from Terraform outputs and Secret Manager. Override with
 VIBE_PROXY_URL and VIBE_PROXY_MASTER_KEY to target another deployment.
@@ -692,9 +924,20 @@ main() {
         block)   cmd_user_block "$@" ;;
         unblock) cmd_user_unblock "$@" ;;
         rotate)  cmd_user_rotate "$@" ;;
+        models)  cmd_user_models "$@" ;;
         delete)  cmd_user_delete "$@" ;;
         ""|help) usage ;;
         *) die "Unknown user command '$action'. See: vibe-admin.sh help" ;;
+      esac
+      ;;
+    models)
+      local action="${1:-}"; shift || true
+      case "$action" in
+        list)    cmd_models_list ;;
+        grant)   cmd_models_grant "$@" ;;
+        revoke)  cmd_models_revoke "$@" ;;
+        ""|help) usage ;;
+        *) die "Unknown models command '$action'. See: vibe-admin.sh help" ;;
       esac
       ;;
     usage)
