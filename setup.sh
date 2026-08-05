@@ -973,6 +973,13 @@ note "A wrong model ID deploys fine and then fails on every request, so check no
 # will use answers the only question that matters, and its 404 distinguishes
 # "wrong ID" from "right ID, wrong region" — which a listing never can.
 
+# Output budget for the probe. Deliberately not 1: reasoning models spend their
+# budget on thinking tokens before emitting any text, so a tight limit returns a
+# 200 carrying nothing and the probe passes a model that cannot answer. Measured
+# on gemini-3.6-flash the cutoff sits between 32 and 64 for a trivial prompt, and
+# a real prompt reasons longer — 256 buys headroom for a few cents a run.
+PROBE_MAX_TOKENS=256
+
 vertex_host() {
   [[ "$1" == "global" ]] && printf 'aiplatform.googleapis.com' ||
     printf '%s-aiplatform.googleapis.com' "$1"
@@ -998,13 +1005,20 @@ probe_model() {
   host="$(vertex_host "$loc")"
 
   if [[ "$m" != */* ]]; then
-    curl -sS --max-time 25 -o /dev/null -w '%{http_code}' \
+    body="$(curl -sS --max-time 25 -w '\n%{http_code}' \
       -H "Authorization: Bearer $token" \
       -H "Content-Type: application/json" \
       -H "x-goog-user-project: $PROJECT_ID" \
       "https://${host}/v1/projects/${PROJECT_ID}/locations/${loc}/publishers/google/models/${m}:generateContent" \
-      -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":1}}' \
-      2>/dev/null
+      -d "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"ping\"}]}],\"generationConfig\":{\"maxOutputTokens\":${PROBE_MAX_TOKENS}}}" \
+      2>/dev/null)" || return 1
+    http_status="$(printf '%s' "$body" | tail -1)"
+    if [[ "$http_status" == 200 ]] &&
+      ! printf '%s' "$body" | grep -q '"text"'; then
+      printf 'empty'
+      return 0
+    fi
+    printf '%s' "$http_status"
     return 0
   fi
 
@@ -1013,7 +1027,7 @@ probe_model() {
     -H "Content-Type: application/json" \
     -H "x-goog-user-project: $PROJECT_ID" \
     "https://${host}/v1/projects/${PROJECT_ID}/locations/${loc}/endpoints/openapi/chat/completions" \
-    -d "$(printf '{"model":"%s","messages":[{"role":"user","content":"ping"}],"max_tokens":16}' "$m")" \
+    -d "$(printf '{"model":"%s","messages":[{"role":"user","content":"ping"}],"max_tokens":%s}' "$m" "$PROBE_MAX_TOKENS")" \
     2>/dev/null)" || return 1
 
   http_status="$(printf '%s' "$body" | tail -1)"
@@ -1022,11 +1036,25 @@ probe_model() {
     printf '404'
     return 0
   fi
+  # A 200 carrying no content is the failure this check exists to catch. Some
+  # models spend the whole budget on reasoning tokens and return
+  # "content": null with a populated reasoning_content — a success by every
+  # measure except the only one that matters.
+  # sed '$d' drops the status line curl appended, so jq is handed the JSON body
+  # alone. Without it jq fails to parse, reports no content, and every model
+  # looks broken.
+  if [[ "$http_status" == 200 ]] &&
+    ! printf '%s' "$body" | sed '$d' |
+    jq -e '(.choices[0].message.content // "") | length > 0' >/dev/null 2>&1; then
+    printf 'empty'
+    return 0
+  fi
   printf '%s' "$http_status"
 }
 
 MODELS_OK=true
 GLOBAL_WORKS=false
+MODELS_EMPTY=false
 if ! command -v curl >/dev/null 2>&1; then
   note "  Skipped — curl not found."
 else
@@ -1037,6 +1065,15 @@ else
     case "$CODE" in
       200)
         printf '  %s✓%s %s — serves from %s\n' "$GREEN" "$RESET" "$m" "$VERTEX_LOCATION"
+        ;;
+      empty)
+        # Serves, authenticates, bills — and returns nothing. Not a region
+        # problem, so it deliberately does not feed the global recovery below.
+        printf '  %s⚠%s %s — answered with no content in %s tokens\n' \
+          "$YELLOW" "$RESET" "$m" "$PROBE_MAX_TOKENS"
+        printf '      %sa reasoning model that spends its whole budget thinking. It will\n' "$DIM"
+        printf '      return empty replies to any IDE that sets a small max_tokens.%s\n' "$RESET"
+        MODELS_EMPTY=true
         ;;
       404)
         printf '  %s✗%s %s — not served from %s\n' "$RED" "$RESET" "$m" "$VERTEX_LOCATION"
@@ -1102,6 +1139,22 @@ head2 "Deploy"
 # prompt by every remaining check, so on a normal terminal they have scrolled
 # out of view by the time the question is asked — which is how an operator ends
 # up answering "deploy?" for a run that is already known to fail.
+# Separate from the failure block below: a model that answers with no content
+# deploys and serves. It is a bad choice, not a broken configuration, and
+# reporting it as "expected to fail" would be wrong.
+if [[ "$MODELS_EMPTY" == true ]]; then
+  cat <<EOF
+${YELLOW}At least one model returned no content.${RESET} It will deploy and serve, but a
+developer whose IDE sets a small max_tokens gets an empty reply and is billed
+for the reasoning tokens that produced it.
+
+Either raise max_tokens in the IDE config you hand out, or pick a model that
+answers without a long think. documentation/COSTS.md Annexure A records which
+ones do.
+
+EOF
+fi
+
 if [[ "$QUOTA_OK" != true || "$MODELS_OK" != true ]]; then
   printf '%sThis deployment is expected to fail:%s\n\n' "$YELLOW" "$RESET"
   [[ "$QUOTA_OK" == true ]] ||
