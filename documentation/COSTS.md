@@ -278,17 +278,34 @@ gemini-3.6-flash** and **2.4× cheaper than flash-lite** on this workload, the
 only model that produced correct code on the first attempt, a 99.97% cache hit
 rate, and ~3s responses. Nothing here is free; this is the cheap one that works.
 
-Two disqualifications worth recording, because both look fine until they are in
-front of a developer:
+## Models to avoid for IDE use
 
-- **`glm-4.7` returned empty content on every attempt**, spending 2,000 tokens
-  on reasoning and 42 seconds to produce nothing. `gpt-oss-120b` did the same
-  once. This is the same defect tracked for Gemini in issue #32, and it is not
-  specific to Gemini — reasoning models exhaust `max_tokens` before emitting any
-  content. Raise `max_tokens` before putting any reasoning model in front of an
-  IDE.
-- **`minimax-m2` emits `<think>` blocks inside `content`**, not in a separate
-  field. The reasoning arrives in the editor as if it were the answer.
+Both of these look fine until they are in front of a developer. Neither is a
+bug in this proxy, and neither will announce itself.
+
+**Do not deploy `zai-org/glm-4.7-maas`.** It returned **empty content on every
+attempt**, spending its full 2,000-token budget on reasoning and 42 seconds per
+call to produce nothing. It answers HTTP 200 and bills normally while doing it.
+`openai/gpt-oss-120b-maas` did the same once out of two runs at
+`temperature: 0` — meaning there is no `max_tokens` that is reliably safe for
+it, only values that fail less often.
+
+`./setup.sh` now catches this: it asserts on response content rather than a
+status code, and reports a model that answers with nothing. That check is the
+only thing standing between a reasoning model and a developer receiving silent
+empty replies, so do not skip it. Tracked in #47, and in #32 for Gemini.
+
+**Do not deploy `minimaxai/minimax-m2-maas` or `deepseek-ai/deepseek-r1-0528-maas`
+for IDE use.** Both emit their chain of thought inside `content`, wrapped in
+`<think>` tags, rather than in the separate `reasoning_content` field the other
+models use. The response is a normal 200 with `finish_reason: stop`; nothing
+marks it as abnormal. An editor renders `content` verbatim, so the model's
+internal deliberation arrives as though it were the answer — and in an
+autocomplete context it would be inserted into the buffer as code.
+
+Stripping `<think>` would mean rewriting model output, which this proxy has
+deliberately avoided. Choosing a different model is the cheaper answer, and
+`qwen3-coder` emits no reasoning field at all. Tracked in #48.
 
 ## LiteLLM's own prices for MaaS models are wrong
 
