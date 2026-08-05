@@ -814,13 +814,53 @@ add_model() {
         "$(awk -v v="$in_cost" 'BEGIN{printf "%.2f", v*1000000}')" \
         "$(awk -v v="$out_cost" 'BEGIN{printf "%.2f", v*1000000}')"
     else
-      # Not fatal, and not silent. Without an override LiteLLM bills against its
-      # own table, which is wrong for these models in the direction that
-      # throttles developers early.
-      printf '  %sCould not find this model in the billing catalog.%s\n' "$YELLOW" "$RESET"
-      printf '  %sLiteLLM will price it from its bundled table, which is wrong for\n' "$DIM"
-      printf '  several MaaS models — budgets may deplete faster than real spend.\n'
-      printf '  See documentation/COSTS.md Annexure A to set the rate by hand.%s\n' "$RESET"
+      # Two different failures hide behind one symptom here, and they break in
+      # opposite directions — so the warning names both rather than guessing.
+      #
+      # If LiteLLM has a price for this model, it may be wrong: four of the
+      # twelve checkable MaaS entries are, by up to 4.55x, which throttles
+      # developers early.
+      #
+      # If LiteLLM has no price, cost calculation raises, the logging path
+      # catches it, records the failure at debug level and returns None. The
+      # request then succeeds having contributed nothing to anyone's budget.
+      # That is the worse outcome and the one with no failure surface at all —
+      # not an error, not a warning, not even a non-zero spend row.
+      cat <<EOF
+
+  ${YELLOW}Could not find this model in the billing catalog.${RESET}
+
+  Its rate could not be verified, so no price override will be written and
+  LiteLLM will fall back to its own table. One of two things follows, and
+  which one cannot be determined from here:
+
+    ${BOLD}LiteLLM has a price${RESET}  — it may be wrong. Four of the twelve MaaS
+                          entries checked are, by up to 4.55x. Budgets then
+                          deplete faster than real spend.
+    ${BOLD}LiteLLM has none${RESET}     — cost calculation fails silently and the model
+                          ${BOLD}consumes no budget at all${RESET}. Per-user caps stop
+                          applying to it, and nothing reports this.
+
+  Set input_cost_per_token / output_cost_per_token by hand in tfvars to remove
+  the doubt. documentation/COSTS.md Annexure A has the rates and how to read
+  them from the catalog yourself.
+
+EOF
+      confirm "  Add $id without a verified price?" ||
+        die "Stopped at your request.
+
+Either pick a model whose rate resolves, or add this one by hand afterwards
+with an explicit price:
+
+  {
+    alias                 = \"$alias\"
+    vertex_model          = \"$id\"
+    input_cost_per_token  = 0.00000015
+    output_cost_per_token = 0.0000006
+  }
+
+Those two numbers are examples — read the real ones from the billing catalog,
+as documented in documentation/COSTS.md Annexure A."
     fi
   fi
 
