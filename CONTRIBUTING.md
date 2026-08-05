@@ -28,6 +28,47 @@ what you actually ran against a real project.
 | `size:` | `S` `M` `L` |
 | `status:` | `blocked` `needs-review` |
 
+## Milestones
+
+**Every issue gets a milestone.** Pick it by which milestone's objective the
+work serves, not by when you expect to do it.
+
+This includes defects found in already-shipped work. A bug is not a separate
+category of thing — it belongs to whichever objective it currently prevents:
+
+| The defect stops... | Milestone |
+|---|---|
+| a real deployment behaving as verified | M1 — Verified working on a real GCP project |
+| an admin operating it day to day | M2 — Admin can run it day to day with confidence |
+| the repo being safe to publish | M3 — Safe to make public |
+| the AWS backend working | M4 — AWS backend |
+
+Read the milestone's description before assigning. `litellm_image` shipping
+unpinned is M1, for instance, not a chore — it is there because it makes every
+API shape M1 verified carry no guarantee.
+
+There is no perpetual maintenance milestone, and there should not be. A
+milestone that never closes is a label wearing a milestone's clothes: the
+progress bar never resolves and the bucket grows forever. If a fix does not
+serve any existing objective, that is a signal the objectives are wrong, not
+that the fix needs a home.
+
+## Pull requests
+
+**PRs carry no labels and no milestone.** The issue holds both, and duplicating
+them means two places to keep in sync and one to forget.
+
+Reference the issue from the **PR body**, not only the commit message. A
+closing keyword in a commit does close the issue on merge, but it does not show
+in the PR sidebar, so the link is invisible to anyone reading the PR:
+
+- `Closes #12` — the PR completes the issue
+- `Refs #12` — the PR advances it but leaves items open
+
+Use `Refs` honestly. A PR that ticks three of five boxes should not close the
+issue, and saying so in the body is what keeps the remaining two from being
+lost.
+
 ## Branches and commits
 
 Branch from `main`, named `<type>-<issue>-<slug>` — `bug-12-cold-start-timeout`,
