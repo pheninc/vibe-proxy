@@ -278,17 +278,34 @@ gemini-3.6-flash** and **2.4× cheaper than flash-lite** on this workload, the
 only model that produced correct code on the first attempt, a 99.97% cache hit
 rate, and ~3s responses. Nothing here is free; this is the cheap one that works.
 
-Two disqualifications worth recording, because both look fine until they are in
-front of a developer:
+## Models to avoid for IDE use
 
-- **`glm-4.7` returned empty content on every attempt**, spending 2,000 tokens
-  on reasoning and 42 seconds to produce nothing. `gpt-oss-120b` did the same
-  once. This is the same defect tracked for Gemini in issue #32, and it is not
-  specific to Gemini — reasoning models exhaust `max_tokens` before emitting any
-  content. Raise `max_tokens` before putting any reasoning model in front of an
-  IDE.
-- **`minimax-m2` emits `<think>` blocks inside `content`**, not in a separate
-  field. The reasoning arrives in the editor as if it were the answer.
+Both of these look fine until they are in front of a developer. Neither is a
+bug in this proxy, and neither will announce itself.
+
+**Do not deploy `zai-org/glm-4.7-maas`.** It returned **empty content on every
+attempt**, spending its full 2,000-token budget on reasoning and 42 seconds per
+call to produce nothing. It answers HTTP 200 and bills normally while doing it.
+`openai/gpt-oss-120b-maas` did the same once out of two runs at
+`temperature: 0` — meaning there is no `max_tokens` that is reliably safe for
+it, only values that fail less often.
+
+`./setup.sh` now catches this: it asserts on response content rather than a
+status code, and reports a model that answers with nothing. That check is the
+only thing standing between a reasoning model and a developer receiving silent
+empty replies, so do not skip it. Tracked in #47, and in #32 for Gemini.
+
+**Do not deploy `minimaxai/minimax-m2-maas` or `deepseek-ai/deepseek-r1-0528-maas`
+for IDE use.** Both emit their chain of thought inside `content`, wrapped in
+`<think>` tags, rather than in the separate `reasoning_content` field the other
+models use. The response is a normal 200 with `finish_reason: stop`; nothing
+marks it as abnormal. An editor renders `content` verbatim, so the model's
+internal deliberation arrives as though it were the answer — and in an
+autocomplete context it would be inserted into the buffer as code.
+
+Stripping `<think>` would mean rewriting model output, which this proxy has
+deliberately avoided. Choosing a different model is the cheaper answer, and
+`qwen3-coder` emits no reasoning field at all. Tracked in #48.
 
 ## LiteLLM's own prices for MaaS models are wrong
 
@@ -337,6 +354,41 @@ This is an upstream data bug, not image drift. LiteLLM's current
 prices the identical model correctly at $0.22/$1.80 under its Bedrock key. The
 same table also lists one Qwen entry at $100,000 per 1M tokens, so this is a
 data-quality problem rather than a single stale row.
+
+### How widespread: one model in three
+
+Every MaaS model compared against the billing catalog, 2026-08-05. Prices per
+1M tokens, input/output:
+
+| Model | LiteLLM | Catalog | |
+| --- | --- | --- | --- |
+| `qwen3-coder-480b-a35b-instruct` | 1.00 / 4.00 | **0.22 / 1.80** | in ×4.55, out ×2.22 |
+| `deepseek-v3.1` | 1.35 / 5.40 | **0.60 / 1.70** | in ×2.25, out ×3.18 |
+| `gpt-oss-120b` | 0.15 / 0.60 | **0.09 / 0.36** | in ×1.67, out ×1.67 |
+| `qwen3-235b-a22b-instruct-2507` | 0.25 / 1.00 | **0.22 / 0.88** | in ×1.14, out ×1.14 |
+| `deepseek-r1-0528` | 1.35 / 5.40 | 1.35 / 5.40 | correct |
+| `deepseek-v3.2` | 0.56 / 1.68 | 0.56 / 1.68 | correct |
+| `minimax-m2` | 0.30 / 1.20 | 0.30 / 1.20 | correct |
+| `kimi-k2-thinking` | 0.60 / 2.50 | 0.60 / 2.50 | correct |
+| `qwen3-next-80b-a3b-instruct` | 0.15 / 1.20 | 0.15 / 1.20 | correct |
+| `qwen3-next-80b-a3b-thinking` | 0.15 / 1.20 | 0.15 / 1.20 | correct |
+| `glm-4.7` | 0.60 / 2.20 | 0.60 / 2.20 | correct |
+| `glm-5` | 1.00 / 3.20 | 1.00 / 3.20 | correct |
+| `llama-3.3-70b-instruct` | **absent** | 0.72 / 0.72 | see below |
+| `gemma-4-26b-a4b-it` | 0.15 / 0.60 | *unmatched* | SKU reads "Gemma-4" |
+| `llama-4-maverick-17b-128e` | 0.35 / 1.15 | *unmatched* | SKU naming differs |
+
+**Four of the twelve comparable models are wrong.** Note `deepseek-v3.1` carries
+R1's exact rate — 1.35/5.40 against both — which reads as a copy-paste in the
+upstream table rather than stale pricing.
+
+The last two are a limit of matching SKU descriptions to model IDs, not a
+demonstrated LiteLLM error; they are unverified either way.
+
+**`llama-3.3-70b-instruct` has no entry at all**, which fails in the opposite
+direction: with no price, spend records as zero and the model consumes no
+budget. Under-counting is worse than over-counting here — over-counting throttles
+early and is visible, under-counting means the cap silently does not apply.
 
 Two things follow. Check any model added to `tfvars` against the billing
 catalog — the Gemini entries happen to be right, which makes the failure easy
