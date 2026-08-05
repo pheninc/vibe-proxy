@@ -72,8 +72,10 @@ variable "vertex_location" {
 
 variable "models" {
   type = list(object({
-    alias        = string
-    vertex_model = string
+    alias                 = string
+    vertex_model          = string
+    input_cost_per_token  = optional(number)
+    output_cost_per_token = optional(number)
   }))
 
   default = [
@@ -95,6 +97,19 @@ variable "models" {
 
     Keep at least one cheap flash-lite model here for autocomplete, which fires
     constantly and dominates token spend.
+
+    input_cost_per_token / output_cost_per_token override what LiteLLM believes a
+    model costs, in dollars per single token. Leave them unset for Gemini, whose
+    bundled prices are correct.
+
+    Set them for open-weight MaaS models, whose prices are not. LiteLLM ships
+    $1.00/$4.00 per 1M for qwen3-coder against Vertex's actual $0.22/$1.80. This
+    changes no bill — Google meters independently — but LiteLLM enforces budgets
+    against its own figure, so a $10 cap otherwise stops a developer at roughly
+    $2.40 of real spend on input-heavy coding traffic.
+
+    Get the real rate from the billing catalog rather than the pricing page,
+    which does not publish open models. See documentation/COSTS.md, Annexure A.
   EOT
 
   validation {

@@ -33,10 +33,12 @@ variable "labels" {
 
 variable "models" {
   type = list(object({
-    alias        = string
-    vertex_model = string
+    alias                 = string
+    vertex_model          = string
+    input_cost_per_token  = optional(number)
+    output_cost_per_token = optional(number)
   }))
-  description = "Models exposed by the proxy. `alias` is what developers reference from their IDE; `vertex_model` is the Vertex AI publisher model ID. Rendered into model_list in the LiteLLM config."
+  description = "Models exposed by the proxy. `alias` is what developers reference from their IDE; `vertex_model` is the Vertex AI publisher model ID. Rendered into model_list in the LiteLLM config. The optional per-token costs override LiteLLM's bundled price table, which is wrong for several Vertex MaaS models and is what budgets are enforced against."
 }
 
 variable "database_mode" {

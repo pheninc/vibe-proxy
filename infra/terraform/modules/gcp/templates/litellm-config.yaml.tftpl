@@ -18,6 +18,17 @@ model_list:
       model: vertex_ai/${m.vertex_model}
       vertex_project: "${project_id}"
       vertex_location: "${vertex_location}"
+%{~ if m.input_cost_per_token != null }
+      # Overrides LiteLLM's bundled price table, which is wrong for several
+      # Vertex MaaS models. This changes no bill — Google meters and charges
+      # independently — but budgets and `usage report` are computed from these
+      # numbers, so leaving them wrong throttles developers early and produces
+      # spend figures that never reconcile against the invoice.
+      input_cost_per_token: ${m.input_cost_per_token}
+%{~ endif }
+%{~ if m.output_cost_per_token != null }
+      output_cost_per_token: ${m.output_cost_per_token}
+%{~ endif }
 %{~ endfor }
 
 litellm_settings:

@@ -116,6 +116,29 @@ tfvar() {
   sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$TFVARS" | head -1
 }
 
+# Every tfvars key this script asks about and writes. Anything else in the file
+# was put there by hand, and option 2 regenerates the file from the questions —
+# so it would be dropped.
+SETUP_MANAGED_KEYS="cloud_provider gcp_project_id gcp_region vertex_location
+models database_mode database_url proxy_max_budget_usd
+default_user_max_budget_usd default_budget_duration store_prompts_in_spend_logs
+spend_log_retention_days min_instances max_instances"
+
+# Top-level assignments in an existing tfvars that this script does not manage.
+# Values are indented, so anchoring to column zero picks up keys and not list
+# elements or map entries.
+unmanaged_tfvars_keys() {
+  [[ -f "$TFVARS" ]] || return 0
+  local k
+  while read -r k; do
+    [[ -n "$k" ]] || continue
+    case " $(printf '%s' "$SETUP_MANAGED_KEYS" | tr '\n' ' ') " in
+      *" $k "*) ;;
+      *) printf '%s\n' "$k" ;;
+    esac
+  done < <(grep -oE '^[a-z_]+' "$TFVARS" | sort -u)
+}
+
 # A failed first apply is normal — an API not yet propagated, a quota project
 # pointing elsewhere, a wrong model ID. Resuming has to be the easy path, and it
 # has to re-run the environment checks rather than skip them, since those are
@@ -129,7 +152,32 @@ if [[ -f "$TFVARS" ]]; then
 
   case "$(ask "Choose 1, 2, or 3" "1")" in
     1) RESUME=true; note "Keeping the existing configuration; re-running environment checks." ;;
-    2) ;;
+    2)
+      # Asked here rather than at write time, which is a dozen questions later.
+      # Being told what you are about to lose is only useful while you can still
+      # decline it.
+      DROPPED="$(unmanaged_tfvars_keys)"
+      if [[ -n "$DROPPED" ]]; then
+        printf '\n%sReconfiguring will drop these hand-set values:%s\n\n' "$YELLOW" "$RESET"
+        printf '%s\n' "$DROPPED" | sed 's/^/  /'
+        cat <<EOF
+
+This script only writes the settings it asks about, so anything else in the file
+is regenerated away. Each will revert to its module default.
+
+${BOLD}Worth checking before you continue${RESET} — these revert silently and matter:
+
+  enable_scope_guardrail   the scope guardrail switches OFF
+  selfhosted_*, name_prefix  can force a resource to be REPLACED, which for the
+                           database VM means losing its data
+  litellm_image            unpins the image, and its bundled price table with it
+
+The file is backed up either way, and option 1 re-deploys without touching it.
+
+EOF
+        confirm "Continue and overwrite?" || exit 1
+      fi
+      ;;
     3) exit 0 ;;
     *) die "Invalid choice." ;;
   esac
@@ -391,10 +439,23 @@ tfvar_model_at() {
     sed -n "$1p"
 }
 
+# Declared here rather than in the models section because the resume path skips
+# that section entirely and still has to have something to probe.
+MODEL_IDS=()
+MODEL_ALIASES=()
+MODEL_IN_COSTS=()
+MODEL_OUT_COSTS=()
+
 if [[ "$RESUME" == true ]]; then
   REGION="$(tfvar gcp_region || true)"
   VERTEX_LOCATION="$(tfvar vertex_location || true)"
   [[ -n "$REGION" ]] || die "Could not read gcp_region from ${TFVARS/#$REPO_ROOT\//}. Re-run and choose option 2 to reconfigure."
+  # Every model, not the first two. Resuming with a third configured by hand and
+  # silently dropping it from the checks is how a deployment reaches apply with
+  # a model nobody verified.
+  while IFS= read -r _m; do
+    [[ -n "$_m" ]] && MODEL_IDS+=("$_m")
+  done < <(sed -n 's/.*vertex_model[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$TFVARS")
   MODEL_CHAT="$(tfvar_model_at 1)"
   MODEL_FAST="$(tfvar_model_at 2)"
   note "Region: $REGION   Vertex: ${VERTEX_LOCATION:-$REGION}"
@@ -494,28 +555,130 @@ esac
 # ---------------------------------------------------------------------------
 head2 "3. Models"
 cat <<EOF
-The proxy exposes two models: one for chat and edits, one for inline
-autocomplete.
+The proxy exposes a model for chat and edits, one for inline autocomplete, and
+optionally more.
 
 ${BOLD}Autocomplete dominates the bill.${RESET} It fires on almost every pause in typing,
 generating far more requests than chat does. Keeping it on a lite tier matters
 more than anything else you will set here.
+
+Open-weight models — Qwen, gpt-oss, Gemma, DeepSeek — are also offered below.
+They are served by Vertex the same way Gemini is, with nothing to host, and the
+coding-focused ones are several times cheaper. See documentation/COSTS.md,
+Annexure A, for measured prices and which ones actually generate usable code.
 
 EOF
 
 # Reads the live publisher-model catalog. This is `model-garden`, not
 # `gcloud ai models list` — the latter returns the project's Model Registry
 # (models you uploaded yourself) and never contains Gemini.
+# --billing-project is not redundant with --project. The catalog lives behind
+# aiplatform.googleapis.com, which bills the *quota* project, and user ADC
+# frequently has none set — in which case gcloud charges its own default client
+# project and the call fails with SERVICE_DISABLED. Without this the list comes
+# back empty and the picker silently falls back to built-in suggestions.
 fetch_models() {
   gcloud ai model-garden models list \
-    --model-filter=gemini --limit=200 --project="$PROJECT_ID" 2>/dev/null |
+    --model-filter=gemini --limit=200 --project="$PROJECT_ID" \
+    --billing-project="$PROJECT_ID" 2>/dev/null |
     grep -oiE 'gemini[a-z0-9._-]*' |
     tr '[:upper:]' '[:lower:]' |
     sed 's/[._-]*$//' |
     sort -u
 }
 
+# Open-weight models served through Vertex Model-as-a-Service. Their IDs carry a
+# publisher prefix and an @version suffix — `qwen/qwen3-coder-...-maas@001` — and
+# the version is dropped because Vertex resolves the bare ID.
+#
+# OCR and embedding models are filtered out: they are in the same catalog, they
+# are not chat models, and offering them here would only produce a deployment
+# that 400s on every IDE request.
+fetch_open_models() {
+  gcloud ai model-garden models list \
+    --model-filter=maas --limit=200 --project="$PROJECT_ID" \
+    --billing-project="$PROJECT_ID" 2>/dev/null |
+    awk '{ print $1 }' |
+    grep -E '^[a-z0-9.-]+/[a-z0-9._-]+-maas' |
+    sed 's/@[0-9]*$//' |
+    grep -viE '(-ocr-|e5-|embedding)' |
+    sort -u
+}
+
+# Vertex AI in the Cloud Billing catalog. Stable ID; the catalog is public and
+# the same for every project.
+VERTEX_BILLING_SERVICE="services/C7E2-9256-1C43"
+
+# fetch_model_price <vertex-id> -> echoes "<input_per_token> <output_per_token>"
+#
+# LiteLLM computes spend from a price table bundled in its image, and that table
+# is wrong for Vertex MaaS models — it carries $1.00/$4.00 per 1M for qwen3-coder
+# where Vertex charges $0.22/$1.80. No bill changes as a result, because Google
+# meters independently, but LiteLLM enforces per-user budgets against its own
+# figure. Left alone, a $10 cap stops a developer at roughly $2.40 of real spend.
+#
+# So read the real rate rather than asking the admin to know this. The billing
+# catalog is authoritative and needs no extra credentials; the public pricing
+# page does not publish open-model rates at all.
+#
+# Matching is fuzzy because SKU descriptions are not model IDs — "Qwen3
+# coder-480b-a35b-instruct Input Token" against
+# qwen/qwen3-coder-480b-a35b-instruct-maas. Both sides are reduced to
+# alphanumerics and tested for containment. Some SKUs are abbreviated past the
+# point of matching (gemma-4-26b-a4b-it bills as plain "Gemma-4"), which is why
+# a miss has to be reported rather than guessed at.
+#
+# Batch and cached SKUs are excluded: they are different rates for different
+# request shapes, and picking one up here would be worse than finding nothing.
+fetch_model_price() {
+  local id="$1" needle token page resp hits all="" in out
+  needle="$(printf '%s' "${id#*/}" | sed 's/-maas$//' |
+    tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')"
+  [[ -n "$needle" ]] || return 1
+  token="$(gcloud auth print-access-token 2>/dev/null)" || return 1
+  [[ -n "$token" ]] || return 1
+
+  page=""
+  while :; do
+    resp="$(curl -sS --max-time 40 \
+      -H "Authorization: Bearer $token" \
+      -H "X-Goog-User-Project: $PROJECT_ID" \
+      "https://cloudbilling.googleapis.com/v1/${VERTEX_BILLING_SERVICE}/skus?pageSize=5000&pageToken=${page}" \
+      2>/dev/null)" || return 1
+    hits="$(printf '%s' "$resp" | jq -r --arg n "$needle" '
+      def norm: ascii_downcase | gsub("[^a-z0-9]"; "");
+      def rate: .pricingInfo[0].pricingExpression.tieredRates[0].unitPrice
+                | ((.units // "0" | tonumber) + ((.nanos // 0) / 1000000000));
+      .skus[]
+      | select(.description | test("Model as a Service"))
+      | select(.description | test("Batch|Cached") | not)
+      | select((.description | norm) | contains($n))
+      | if (.description | test("Input Token")) then "in \(rate)"
+        elif (.description | test("Output Token")) then "out \(rate)"
+        else empty end' 2>/dev/null)"
+    [[ -n "$hits" ]] && all="$all$hits"$'\n'
+    # Input and output SKUs routinely land on different pages, so both have to
+    # be accumulated before deciding anything.
+    page="$(printf '%s' "$resp" | jq -r '.nextPageToken // empty' 2>/dev/null)"
+    [[ -n "$page" ]] || break
+  done
+
+  in="$(printf '%s' "$all" | awk '$1=="in"  {print $2; exit}')"
+  out="$(printf '%s' "$all" | awk '$1=="out" {print $2; exit}')"
+  [[ -n "$in" && -n "$out" ]] || return 1
+  # The API returns exponent notation. Terraform accepts it, but a tfvars an
+  # admin has to read and sanity-check against a pricing page should not.
+  printf '%s %s' "$(to_decimal "$in")" "$(to_decimal "$out")"
+}
+
+# 9e-08 -> 0.00000009. Ten places covers the smallest per-token rate in the
+# catalog with room to spare.
+to_decimal() {
+  awk -v v="$1" 'BEGIN { s = sprintf("%.10f", v); sub(/0+$/, "", s); print s }'
+}
+
 MODEL_LIST="$(fetch_models || true)"
+OPEN_MODEL_LIST="$(fetch_open_models || true)"
 
 # The catalog sits behind aiplatform.googleapis.com, which is not enabled on a
 # fresh project. Rather than fall back to a hardcoded list that goes stale —
@@ -538,7 +701,7 @@ if [[ -z "$MODEL_LIST" ]]; then
 fi
 
 if [[ -n "$MODEL_LIST" ]]; then
-  printf '%sGemini models available in %s:%s\n\n' "$BOLD" "$PROJECT_ID" "$RESET"
+  printf '%sModels available in %s:%s\n\n' "$BOLD" "$PROJECT_ID" "$RESET"
 else
   MODEL_LIST="gemini-3.6-flash
 gemini-3.5-flash
@@ -547,6 +710,16 @@ gemini-3.5-flash-lite
 gemini-2.5-flash-lite"
   printf '%sShowing built-in suggestions, not your live catalog.%s\n' "$YELLOW" "$RESET"
   printf 'Google changes the model list often, so verify these after deploying.\n\n'
+fi
+
+# Open models go after the Gemini ones so the numbering of the common choices
+# does not shift for anyone following the README. If the catalog could not be
+# read there is deliberately no built-in fallback list: availability varies far
+# more by project than Gemini's does, and a stale suggestion here would be
+# offering something that cannot be deployed.
+if [[ -n "$OPEN_MODEL_LIST" ]]; then
+  MODEL_LIST="$MODEL_LIST
+$OPEN_MODEL_LIST"
 fi
 
 # Numbered picker. Accepts an index or any model ID typed directly, since the
@@ -562,8 +735,10 @@ choose_model() {
 
   for m in "${opts[@]}"; do
     case "$m" in
-      *lite*) printf '  %2d) %-28s %scheapest — best for autocomplete%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
-      *pro*) printf '  %2d) %-28s %shighest quality, several times the cost%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      */*coder*) printf '  %2d) %-44s %sopen-weight — cheapest that codes well%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      */*) printf '  %2d) %-44s %sopen-weight%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      *lite*) printf '  %2d) %-44s %scheapest — best for autocomplete%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
+      *pro*) printf '  %2d) %-44s %shighest quality, several times the cost%s\n' "$i" "$m" "$DIM" "$RESET" >&2 ;;
       *) printf '  %2d) %s\n' "$i" "$m" >&2 ;;
     esac
     i=$((i + 1))
@@ -593,12 +768,92 @@ choose_model() {
   die "No valid model selected after 3 attempts."
 }
 
+# For Gemini the alias and the Vertex ID are the same string, so nothing has to
+# be asked. Open-weight IDs are not: `qwen/qwen3-coder-480b-a35b-instruct-maas`
+# is what Vertex needs and not something anyone wants to type into an IDE every
+# day, so the two are carried separately from here on.
+model_default_alias() {
+  local n="${1#*/}" # drop the publisher prefix
+  n="${n%-maas}"    # and the MaaS suffix
+  # Most of what remains is parameter counts and variant tags. The first two
+  # segments are the part a human recognises: qwen3-coder, gpt-oss, glm-4.7.
+  case "$n" in
+    *-*-*) printf '%s' "$(printf '%s' "$n" | cut -d- -f1,2)" ;;
+    *) printf '%s' "$n" ;;
+  esac
+}
+
+# add_model <vertex-id>
+add_model() {
+  local id="$1" alias="$1" existing
+  if [[ "$id" == */* ]]; then
+    alias="$(ask "  Alias developers will type for it" "$(model_default_alias "$id")")"
+    [[ -n "$alias" ]] || alias="$(model_default_alias "$id")"
+  fi
+
+  # Aliases are the keys LiteLLM routes on, so two models sharing one is not a
+  # cosmetic problem — it is a config where one of them is unreachable. The
+  # derived alias collides readily: qwen3-next-80b-a3b-instruct and
+  # qwen3-next-80b-a3b-thinking both shorten to "qwen3-next".
+  for existing in ${MODEL_ALIASES+"${MODEL_ALIASES[@]}"}; do
+    if [[ "$existing" == "$alias" ]]; then
+      printf '  %sAlias "%s" is already used by another model.%s\n' \
+        "$YELLOW" "$alias" "$RESET"
+      alias="$(ask "  A different alias for it" "${alias}-2")"
+      break
+    fi
+  done
+
+  local in_cost="" out_cost="" price=""
+  if [[ "$id" == */* ]]; then
+    printf '  %sreading the real rate from the billing catalog...%s\n' "$DIM" "$RESET"
+    if price="$(fetch_model_price "$id")"; then
+      in_cost="${price%% *}"
+      out_cost="${price##* }"
+      printf '  %s✓%s $%s in / $%s out per 1M tokens\n' "$GREEN" "$RESET" \
+        "$(awk -v v="$in_cost" 'BEGIN{printf "%.2f", v*1000000}')" \
+        "$(awk -v v="$out_cost" 'BEGIN{printf "%.2f", v*1000000}')"
+    else
+      # Not fatal, and not silent. Without an override LiteLLM bills against its
+      # own table, which is wrong for these models in the direction that
+      # throttles developers early.
+      printf '  %sCould not find this model in the billing catalog.%s\n' "$YELLOW" "$RESET"
+      printf '  %sLiteLLM will price it from its bundled table, which is wrong for\n' "$DIM"
+      printf '  several MaaS models — budgets may deplete faster than real spend.\n'
+      printf '  See documentation/COSTS.md Annexure A to set the rate by hand.%s\n' "$RESET"
+    fi
+  fi
+
+  MODEL_IDS+=("$id")
+  MODEL_ALIASES+=("$alias")
+  MODEL_IN_COSTS+=("$in_cost")
+  MODEL_OUT_COSTS+=("$out_cost")
+  printf '  selected: %s%s\n' "$id" \
+    "$([[ "$alias" != "$id" ]] && printf ' (as "%s")' "$alias")"
+}
+
 MODEL_CHAT="$(choose_model "Chat / edit model" "gemini-3.6-flash")"
-printf '  selected: %s\n\n' "$MODEL_CHAT"
+add_model "$MODEL_CHAT"
+printf '\n'
 
 printf '%sAutocomplete — keep this on a lite tier.%s\n\n' "$BOLD" "$RESET"
 MODEL_FAST="$(choose_model "Autocomplete model" "gemini-3.5-flash-lite")"
-printf '  selected: %s\n' "$MODEL_FAST"
+add_model "$MODEL_FAST"
+
+# A third slot covers the common case this script previously could not express:
+# keeping Gemini for autocomplete while putting chat — or a second opinion — on
+# a cheaper open-weight model. Adding it here rather than by hand matters,
+# because a hand-added entry is discarded the next time this script runs.
+printf '\n'
+if [[ -n "$OPEN_MODEL_LIST" ]] && confirm "Add another model?"; then
+  printf '\n'
+  # Defaulted rather than left blank: choose_model dies after three empty
+  # answers, and dying here would discard every question already answered.
+  OPEN_DEFAULT="$(printf '%s\n' "$OPEN_MODEL_LIST" | grep -m1 'coder' ||
+    printf '%s\n' "$OPEN_MODEL_LIST" | head -1)"
+  MODEL_EXTRA="$(choose_model "Additional model" "$OPEN_DEFAULT")"
+  [[ -n "$MODEL_EXTRA" ]] && add_model "$MODEL_EXTRA"
+fi
 
 # ---------------------------------------------------------------------------
 head2 "4. Spending limits"
@@ -652,6 +907,16 @@ fi
 # ---------------------------------------------------------------------------
 head2 "Writing configuration"
 
+# Regenerating the file drops anything this script does not ask about, so keep
+# the old one. Timestamped rather than a single .bak, because the reconfigure
+# that loses a setting is often followed by another before anyone notices.
+if [[ -f "$TFVARS" ]]; then
+  TFVARS_BACKUP="${TFVARS}.backup-$(date -u +%Y%m%dT%H%M%SZ)"
+  cp "$TFVARS" "$TFVARS_BACKUP"
+  chmod 600 "$TFVARS_BACKUP"
+  note "Backed up the previous configuration to ${TFVARS_BACKUP##*/}"
+fi
+
 {
   printf '# Generated by setup.sh on %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf '# Edit freely; re-running setup.sh will ask before overwriting.\n\n'
@@ -660,8 +925,22 @@ head2 "Writing configuration"
   printf 'gcp_region      = "%s"\n' "$REGION"
   printf 'vertex_location = "%s"\n\n' "$VERTEX_LOCATION"
   printf 'models = [\n'
-  printf '  { alias = "%s", vertex_model = "%s" },\n' "$MODEL_CHAT" "$MODEL_CHAT"
-  printf '  { alias = "%s", vertex_model = "%s" },\n' "$MODEL_FAST" "$MODEL_FAST"
+  for _i in "${!MODEL_IDS[@]}"; do
+    if [[ -n "${MODEL_IN_COSTS[$_i]}" && -n "${MODEL_OUT_COSTS[$_i]}" ]]; then
+      # Read from the billing catalog at selection time. Present because
+      # LiteLLM's bundled price table is wrong for these models and is what
+      # per-user budgets are enforced against.
+      printf '  {\n'
+      printf '    alias                 = "%s"\n' "${MODEL_ALIASES[$_i]}"
+      printf '    vertex_model          = "%s"\n' "${MODEL_IDS[$_i]}"
+      printf '    input_cost_per_token  = %s\n' "${MODEL_IN_COSTS[$_i]}"
+      printf '    output_cost_per_token = %s\n' "${MODEL_OUT_COSTS[$_i]}"
+      printf '  },\n'
+    else
+      printf '  { alias = "%s", vertex_model = "%s" },\n' \
+        "${MODEL_ALIASES[$_i]}" "${MODEL_IDS[$_i]}"
+    fi
+  done
   printf ']\n\n'
   printf 'database_mode = "%s"\n' "$DATABASE_MODE"
   [[ -n "$DATABASE_URL" ]] && printf 'database_url  = "%s"\n' "$DATABASE_URL"
@@ -700,17 +979,50 @@ vertex_host() {
 }
 
 # probe_model <location> <model> -> echoes the HTTP status
+#
+# Two model families, two request shapes. Gemini answers on the publisher
+# endpoint with `contents`; open-weight MaaS models answer on the shared
+# OpenAI-compatible endpoint with `messages`, and probing one with the other's
+# shape fails in a way that looks exactly like the model not existing.
+#
+# The open-weight branch also reports its unavailability differently: HTTP 400
+# with "not available in region" or "only available via global endpoint", where
+# Gemini returns a plain 404. Both are mapped to 404 below so the existing
+# wrong-region recovery — which is the same recovery — can handle them.
 probe_model() {
-  local loc="$1" m="$2" token
+  # Not named `status`: that is read-only in zsh, and this file gets sourced by
+  # hand often enough that the assignment failing silently is a real cost.
+  local loc="$1" m="$2" token host body http_status
   token="$(gcloud auth application-default print-access-token 2>/dev/null)" || return 1
   [[ -n "$token" ]] || return 1
-  curl -sS --max-time 25 -o /dev/null -w '%{http_code}' \
+  host="$(vertex_host "$loc")"
+
+  if [[ "$m" != */* ]]; then
+    curl -sS --max-time 25 -o /dev/null -w '%{http_code}' \
+      -H "Authorization: Bearer $token" \
+      -H "Content-Type: application/json" \
+      -H "x-goog-user-project: $PROJECT_ID" \
+      "https://${host}/v1/projects/${PROJECT_ID}/locations/${loc}/publishers/google/models/${m}:generateContent" \
+      -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":1}}' \
+      2>/dev/null
+    return 0
+  fi
+
+  body="$(curl -sS --max-time 40 -w '\n%{http_code}' \
     -H "Authorization: Bearer $token" \
     -H "Content-Type: application/json" \
     -H "x-goog-user-project: $PROJECT_ID" \
-    "https://$(vertex_host "$loc")/v1/projects/${PROJECT_ID}/locations/${loc}/publishers/google/models/${m}:generateContent" \
-    -d '{"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":1}}' \
-    2>/dev/null
+    "https://${host}/v1/projects/${PROJECT_ID}/locations/${loc}/endpoints/openapi/chat/completions" \
+    -d "$(printf '{"model":"%s","messages":[{"role":"user","content":"ping"}],"max_tokens":16}' "$m")" \
+    2>/dev/null)" || return 1
+
+  http_status="$(printf '%s' "$body" | tail -1)"
+  if [[ "$http_status" == 400 ]] &&
+    printf '%s' "$body" | grep -qiE 'not available in region|only available via global'; then
+    printf '404'
+    return 0
+  fi
+  printf '%s' "$http_status"
 }
 
 MODELS_OK=true
@@ -718,7 +1030,7 @@ GLOBAL_WORKS=false
 if ! command -v curl >/dev/null 2>&1; then
   note "  Skipped — curl not found."
 else
-  for m in "$MODEL_CHAT" "$MODEL_FAST"; do
+  for m in "${MODEL_IDS[@]}"; do
     # A tfvars with a single model leaves the second empty on the resume path.
     [[ -n "$m" ]] || continue
     CODE="$(probe_model "$VERTEX_LOCATION" "$m" || true)"
