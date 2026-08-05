@@ -338,6 +338,41 @@ prices the identical model correctly at $0.22/$1.80 under its Bedrock key. The
 same table also lists one Qwen entry at $100,000 per 1M tokens, so this is a
 data-quality problem rather than a single stale row.
 
+### How widespread: one model in three
+
+Every MaaS model compared against the billing catalog, 2026-08-05. Prices per
+1M tokens, input/output:
+
+| Model | LiteLLM | Catalog | |
+| --- | --- | --- | --- |
+| `qwen3-coder-480b-a35b-instruct` | 1.00 / 4.00 | **0.22 / 1.80** | in ×4.55, out ×2.22 |
+| `deepseek-v3.1` | 1.35 / 5.40 | **0.60 / 1.70** | in ×2.25, out ×3.18 |
+| `gpt-oss-120b` | 0.15 / 0.60 | **0.09 / 0.36** | in ×1.67, out ×1.67 |
+| `qwen3-235b-a22b-instruct-2507` | 0.25 / 1.00 | **0.22 / 0.88** | in ×1.14, out ×1.14 |
+| `deepseek-r1-0528` | 1.35 / 5.40 | 1.35 / 5.40 | correct |
+| `deepseek-v3.2` | 0.56 / 1.68 | 0.56 / 1.68 | correct |
+| `minimax-m2` | 0.30 / 1.20 | 0.30 / 1.20 | correct |
+| `kimi-k2-thinking` | 0.60 / 2.50 | 0.60 / 2.50 | correct |
+| `qwen3-next-80b-a3b-instruct` | 0.15 / 1.20 | 0.15 / 1.20 | correct |
+| `qwen3-next-80b-a3b-thinking` | 0.15 / 1.20 | 0.15 / 1.20 | correct |
+| `glm-4.7` | 0.60 / 2.20 | 0.60 / 2.20 | correct |
+| `glm-5` | 1.00 / 3.20 | 1.00 / 3.20 | correct |
+| `llama-3.3-70b-instruct` | **absent** | 0.72 / 0.72 | see below |
+| `gemma-4-26b-a4b-it` | 0.15 / 0.60 | *unmatched* | SKU reads "Gemma-4" |
+| `llama-4-maverick-17b-128e` | 0.35 / 1.15 | *unmatched* | SKU naming differs |
+
+**Four of the twelve comparable models are wrong.** Note `deepseek-v3.1` carries
+R1's exact rate — 1.35/5.40 against both — which reads as a copy-paste in the
+upstream table rather than stale pricing.
+
+The last two are a limit of matching SKU descriptions to model IDs, not a
+demonstrated LiteLLM error; they are unverified either way.
+
+**`llama-3.3-70b-instruct` has no entry at all**, which fails in the opposite
+direction: with no price, spend records as zero and the model consumes no
+budget. Under-counting is worse than over-counting here — over-counting throttles
+early and is visible, under-counting means the cap silently does not apply.
+
 Two things follow. Check any model added to `tfvars` against the billing
 catalog — the Gemini entries happen to be right, which makes the failure easy
 to miss. And prefer a per-model override in the config template to trusting the
