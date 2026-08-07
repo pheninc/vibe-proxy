@@ -438,6 +438,49 @@ Layered, in the order they take effect:
 The single highest-leverage setting is putting autocomplete on a flash-lite
 model. It fires constantly and will otherwise dominate your bill.
 
+### Budget alerts: two things that catch people
+
+**They need a grant you may not have.** Creating the budget requires
+`roles/billing.costsManager` **on the billing account**, which is separate from
+owning the project. Plenty of people running this repo will have project
+ownership and not this. That is why `billing_account_id` is opt-in and empty by
+default — a hard failure here would block an otherwise working deployment over
+a notification-only feature.
+
+If you set it without the grant, `apply` fails on
+`google_billing_budget.proxy`. Leave the variable empty and everything else
+deploys normally; you simply have no alert.
+
+**`monthly_budget_usd` is not in dollars.** It is in whatever currency the
+billing account is denominated in, because a budget amount must match the
+account's currency — a mismatch is rejected with a bare `400` that names no
+field.
+
+On an INR-denominated account, `monthly_budget_usd = 5` creates a **₹5** budget,
+about $0.06. Verified on a live resource: the API reports
+`{'currencyCode': 'INR', 'units': '5'}`.
+
+Set the number in your billing account's currency and ignore the `_usd` in the
+name. Getting this wrong is quiet and unhelpful in the same direction — a budget
+set far too low fires every threshold immediately and permanently, and alerts
+that always fire get muted, which leaves you with no alert at all.
+
+Check what actually got created rather than trusting the value you set:
+
+```bash
+BA=$(gcloud billing projects describe YOUR_PROJECT \
+      --format='value(billingAccountName)' | sed 's|billingAccounts/||')
+curl -s -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+     -H "X-Goog-User-Project: YOUR_PROJECT" \
+  "https://billingbudgets.googleapis.com/v1/billingAccounts/${BA}/budgets" |
+  jq '.budgets[] | {displayName, amount, services: .budgetFilter.services}'
+```
+
+The `services` filter should read `services/C7E2-9256-1C43` — Vertex AI. A
+filter naming a service that does not exist matches no spend and reports $0
+forever while looking perfectly healthy, which is how this was broken before
+2026-07-29.
+
 ---
 
 ## Troubleshooting
